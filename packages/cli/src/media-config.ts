@@ -3,21 +3,21 @@
  * Settings UI to `.html-video/media-config.json` under the project root, so
  * users don't have to set environment variables by hand.
  *
- * Credential precedence when resolving (config file wins over env, since the
- * GUI is the explicit user choice):
- *   media-config.json  →  OD_MINIMAX_API_KEY / MINIMAX_API_KEY env
- *
- * Mirrors open-design's `.od/media-config.json` shape loosely; we only need
- * MiniMax here. The file holds the raw key, so it lives in the gitignored
- * `.html-video/` runtime dir, never the repo.
+ * Supports both Edge-TTS (via 9router) and MiniMax.
  */
 
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { resolveMinimaxCredentials, type MinimaxCredentials } from '@html-video/core';
+import {
+  resolveMinimaxCredentials,
+  type MinimaxCredentials,
+  resolveEdgeTtsCredentials,
+  type EdgeTtsCredentials,
+} from '@html-video/core';
 
 interface MediaConfig {
   minimax?: { apiKey?: string; baseUrl?: string };
+  edgeTts?: { apiKey?: string; baseUrl?: string };
 }
 
 export class MediaConfigStore {
@@ -41,6 +41,51 @@ export class MediaConfigStore {
   private write(cfg: MediaConfig): void {
     if (!existsSync(this.dir)) mkdirSync(this.dir, { recursive: true });
     writeFileSync(this.path, JSON.stringify(cfg, null, 2), { mode: 0o600 });
+  }
+
+  /** Status of Edge-TTS configuration */
+  getEdgeTtsStatus(): { configured: boolean; source: 'config' | 'env' | 'default'; maskedKey: string; baseUrl: string } {
+    const cfg = this.read().edgeTts;
+    if (cfg?.baseUrl) {
+      return {
+        configured: true,
+        source: 'config',
+        maskedKey: cfg.apiKey ? mask(cfg.apiKey) : '9router-auth',
+        baseUrl: cfg.baseUrl,
+      };
+    }
+    const env = resolveEdgeTtsCredentials();
+    return {
+      configured: true,
+      source: env.apiKey ? 'env' : 'default',
+      maskedKey: env.apiKey ? mask(env.apiKey) : '9router-auth',
+      baseUrl: env.baseUrl,
+    };
+  }
+
+  setEdgeTts(apiKey: string, baseUrl?: string): void {
+    const cfg = this.read();
+    cfg.edgeTts = {};
+    if (apiKey) cfg.edgeTts.apiKey = apiKey.trim();
+    if (baseUrl) cfg.edgeTts.baseUrl = baseUrl.trim();
+    this.write(cfg);
+  }
+
+  clearEdgeTts(): void {
+    const cfg = this.read();
+    delete cfg.edgeTts;
+    this.write(cfg);
+  }
+
+  resolveEdgeTts(): EdgeTtsCredentials {
+    const cfg = this.read().edgeTts;
+    if (cfg?.baseUrl) {
+      return {
+        apiKey: cfg.apiKey || process.env.ANTHROPIC_API_KEY || process.env.EDGE_TTS_API_KEY || '',
+        baseUrl: cfg.baseUrl,
+      };
+    }
+    return resolveEdgeTtsCredentials();
   }
 
   /** What the Settings UI shows: whether a key is set + masked key + base URL.
@@ -77,10 +122,6 @@ export class MediaConfigStore {
   resolveMinimax(): MinimaxCredentials | null {
     const cfg = this.read().minimax;
     if (cfg?.apiKey) {
-      // Default to the international endpoint when none is set. The old
-      // api.minimaxi.chat host is RETIRED server-side (issue #4); MiniMax now
-      // splits into api.minimax.io (international) and api.minimaxi.com (China),
-      // and keys are region-bound — so the Settings UI asks the user to pick.
       const baseUrl = (cfg.baseUrl || '').trim().replace(/\/$/, '') || 'https://api.minimax.io/v1';
       return { apiKey: cfg.apiKey, baseUrl };
     }

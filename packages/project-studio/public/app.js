@@ -23,15 +23,12 @@ const MUSIC_PRESETS = [
   { key: 'epic',      prompt: 'epic orchestral, powerful drums, soaring brass, dramatic and inspiring' },
 ];
 
-// Narration voices — MiniMax built-in voice_ids, all verified usable.
-// `key` maps to a localized label (soundtrack.voice_<key>).
+// Narration voices — Edge-TTS voice_ids via 9router
 const NARRATION_VOICES = [
-  { key: 'male_warm',     voiceId: 'male-qn-qingse' },
-  { key: 'male_pro',      voiceId: 'male-qn-jingying' },
-  { key: 'male_deep',     voiceId: 'audiobook_male_1' },
-  { key: 'female_anchor', voiceId: 'presenter_female' },
-  { key: 'female_mature', voiceId: 'female-yujie' },
-  { key: 'female_sweet',  voiceId: 'female-shaonv' },
+  { key: 'male_warm',     voiceId: 'vi-VN-HoaiMyNeural' },
+  { key: 'male_pro',      voiceId: 'vi-VN-NamMinhNeural' },
+  { key: 'male_deep',     voiceId: 'en-US-JennyNeural' },
+  { key: 'female_anchor', voiceId: 'en-US-GuyNeural' },
 ];
 
 const API = {
@@ -316,14 +313,14 @@ async function unenhanceFrameAction(nodeId) {
  */
 function isExportIntent(text) {
   if (!text) return false;
-  const t = text.trim();
-  if (t.length > 40) return false;        // long messages are content / iterate requests
-  if (/https?:\/\//i.test(t)) return false; // a link is ALWAYS source material to build from, never "export"
+  const trimmed = text.trim();
+  if (trimmed.length > 40) return false;        // long messages are content / iterate requests
+  if (/https?:\/\//i.test(trimmed)) return false; // a link is ALWAYS source material to build from, never "export"
   // "生成/做一个视频" is the most common way to ask to CREATE a video — it must
   // NOT count as export. Only match explicit export/render verbs that target an
   // already-produced result: 导出 / 出片 / 渲染 / export / render / encode / 输出mp4.
-  return /^\s*(?:export|render|encode|导出(?:视频|为?\s?mp4)?|出片|渲染|输出\s?mp4|存为\s?mp4)\s*$/i.test(t)
-    || /(?:^|\s)(?:导出|出片|渲染成?|export|render|encode)(?:$|\s|视频|为?\s?mp4|成\s?mp4)/i.test(t);
+  return /^\s*(?:export|render|encode|xuất(?:\s*video|\s*mp4|\s*ra\s*mp4)?|xuat|lưu\s*mp4|导出(?:视频|为?\s?mp4)?|出片|渲染|输出\s?mp4|存为\s?mp4)\s*$/i.test(trimmed)
+    || /(?:^|\s)(?:xuất|xuat|lưu|导出|出片|渲染成?|export|render|encode)(?:$|\s|video|mp4|视频|为?\s?mp4|成\s?mp4)/i.test(trimmed);
 }
 
 async function revealExportedFile() {
@@ -1098,7 +1095,8 @@ function wireSoundtrackPanel() {
       payload.music = { prompt: mp, instrumental: true, volumeDb: Number(musicVol.value) };
     } else {
       // Stitch every frame's line in order into one narration track.
-      const stitched = sortedFrames
+      const frames = liveFrames();
+      const stitched = frames
         .map((f) => (state._narrationByFrame[f.graphNodeId] || '').trim())
         .filter((s) => s.length > 0).join('\n');
       const nt = stitched || narrationText.value.trim();
@@ -1182,12 +1180,12 @@ function renderSoundtrackPreview(soundtrack) {
 
 // ============== composer attachments ==============
 function attachmentKind(file) {
-  const t = (file.type || '').toLowerCase();
-  if (t.startsWith('image/')) return 'image';
-  if (t.startsWith('video/')) return 'video';
-  if (t.startsWith('audio/')) return 'audio';
-  if (t === 'application/json' || t === 'text/csv' || /\.(csv|tsv|json)$/i.test(file.name)) return 'data';
-  if (t.startsWith('text/')) return 'text';
+  const mime = (file.type || '').toLowerCase();
+  if (mime.startsWith('image/')) return 'image';
+  if (mime.startsWith('video/')) return 'video';
+  if (mime.startsWith('audio/')) return 'audio';
+  if (mime === 'application/json' || mime === 'text/csv' || /\.(csv|tsv|json)$/i.test(file.name)) return 'data';
+  if (mime.startsWith('text/')) return 'text';
   return 'reference-link';
 }
 function iconForKind(k) {
@@ -1576,8 +1574,8 @@ function renderMessage(m, idx) {
       const after = state.messages.slice(idx + 1);
       const nextUser = after.find((x) => x.role === 'user');
       if (nextUser) {
-        const t = (nextUser.content ?? '').trim();
-        if (t === '[hv-confirm:generate]') {
+        const uText = (nextUser.content ?? '').trim();
+        if (uText === '[hv-confirm:generate]') {
           // Did anything productive happen between this user click and the
           // next user turn?
           const userIdx = after.indexOf(nextUser);
@@ -1593,9 +1591,9 @@ function renderMessage(m, idx) {
             }
             return false;
           });
-          if (sawSuccess) resolved = '✓ 开始生成';
-        } else if (t === '[hv-confirm:edit]') {
-          resolved = '✏️ 改一下';
+          if (sawSuccess) resolved = t('chat.summary.confirm_generate');
+        } else if (uText === '[hv-confirm:edit]') {
+          resolved = t('chat.summary.confirm_edit');
         }
       }
     }
@@ -1792,14 +1790,14 @@ function renderFormCard(form, submitted, msgIdx) {
     : '';
   const dropHtml = allowAttachments && !submitted ? `
     <div class="form-attachments" data-form-msg="${msgIdx}">
-      <div class="form-drop-hint">📎 拖拽 / 粘贴 / 选择文件作为素材（logo、截图、数据 CSV…可选）</div>
+      <div class="form-drop-hint">📎 Kéo thả / Dán / Chọn tệp làm tư liệu (logo, ảnh chụp, dữ liệu CSV... tùy chọn)</div>
       <div class="form-attachment-list" id="form-att-${msgIdx}"></div>
       <input type="file" id="form-file-${msgIdx}" multiple style="display:none" />
-      <button type="button" class="form-attach-btn" data-form-msg="${msgIdx}">+ 添加文件</button>
+      <button type="button" class="form-attach-btn" data-form-msg="${msgIdx}">+ Thêm tệp</button>
     </div>` : '';
   const actionsHtml = submitted ? '' : `
     <div class="form-actions">
-      <button class="form-submit" data-form-msg="${msgIdx}">提交 ↵</button>
+      <button class="form-submit" data-form-msg="${msgIdx}">Gửi ↵</button>
     </div>`;
   return `<div class="form-card${submitted ? ' submitted' : ''}">
     <div class="form-title">${esc(title)}</div>
@@ -1812,7 +1810,7 @@ function renderFormCard(form, submitted, msgIdx) {
 
 // === hv-confirm render ===
 function renderConfirmCard(confirm, resolved, msgIdx) {
-  const title = confirm.title || 'Looks right?';
+  const title = confirm.title || 'Xác nhận thông tin?';
   const summary = confirm.summary || [];
   const actions = confirm.actions || ['generate', 'edit'];
   const summaryHtml = summary.map((s) => {
@@ -1825,8 +1823,8 @@ function renderConfirmCard(confirm, resolved, msgIdx) {
   }).join('');
   const actionsHtml = resolved ? '' : `
     <div class="confirm-actions">
-      ${actions.includes('generate') ? `<button class="confirm-go" data-confirm-msg="${msgIdx}" data-action="generate">✓ 开始生成</button>` : ''}
-      ${actions.includes('edit') ? `<button class="confirm-edit" data-confirm-msg="${msgIdx}" data-action="edit">✏️ 修改</button>` : ''}
+      ${actions.includes('generate') ? `<button class="confirm-go" data-confirm-msg="${msgIdx}" data-action="generate">✓ Bắt đầu tạo</button>` : ''}
+      ${actions.includes('edit') ? `<button class="confirm-edit" data-confirm-msg="${msgIdx}" data-action="edit">✏️ Chỉnh sửa</button>` : ''}
     </div>`;
   return `<div class="confirm-card${resolved ? ' resolved' : ''}">
     <div class="confirm-title">${esc(title)}</div>
@@ -2043,9 +2041,9 @@ function attachTextEditOverlay(iframe) {
     if (e.key === 'Escape') { e.preventDefault(); target.blur(); }
   });
   doc.addEventListener('focusout', (e) => {
-    const t = e.target;
-    if (t && t.matches && t.matches('[data-hv-text][contenteditable="true"]')) {
-      finishEdit(t);
+    const targetEl = e.target;
+    if (targetEl && targetEl.matches && targetEl.matches('[data-hv-text][contenteditable="true"]')) {
+      finishEdit(targetEl);
     }
   }, true);
 }
@@ -2066,7 +2064,7 @@ async function commitInlineTextEdits(iframe) {
     if (!r.ok) throw new Error(`fetch failed ${r.status}`);
     serverHtml = await r.text();
   } catch (e) {
-    toast(`保存失败：${e.message}`, 'error');
+    toast(`Lưu thất bại: ${e.message}`, 'error');
     return;
   }
   const parser = new DOMParser();
@@ -2099,7 +2097,7 @@ async function commitInlineTextEdits(iframe) {
       body: JSON.stringify({ html: out }),
     });
     if (!r.ok) throw new Error(`save failed ${r.status}`);
-    toast(`已保存 ${changed} 处修改`, 'success');
+    toast(`Đã lưu ${changed} thay đổi`, 'success');
     // Refresh local project state so frames-strip thumbnails cache-bust.
     if (fid) {
       const pr = await API.getProject(projectId);
@@ -2107,7 +2105,7 @@ async function commitInlineTextEdits(iframe) {
       renderFramesStrip();
     }
   } catch (e) {
-    toast(`保存失败：${e.message}`, 'error');
+    toast(`Lưu thất bại: ${e.message}`, 'error');
   }
 }
 
@@ -2193,7 +2191,7 @@ function renderFramesStrip() {
       <div class="frame-thumb">
         ${thumbInner}
         ${enhanceCtl}
-        ${isFocus ? '<div class="focus-mark" title="正在编辑此帧">✎</div>' : ''}
+        ${isFocus ? '<div class="focus-mark" title="Đang chỉnh sửa phân cảnh này">✎</div>' : ''}
       </div>
       <div class="frame-tab-label">
         <span class="order">${String(f.order + 1).padStart(2, '0')}</span>
@@ -2690,17 +2688,17 @@ function applyGalleryScales(grid) {
   });
 }
 
-function isPortraitTemplate(t) {
-  const aspects = t?.output?.resolution?.supported_aspects ?? [];
+function isPortraitTemplate(tmpl) {
+  const aspects = tmpl?.output?.resolution?.supported_aspects ?? [];
   return aspects.includes('9:16') && !aspects.includes('16:9');
 }
 
-function templateEntryPath(t) {
+function templateEntryPath(tmpl) {
   // The template's entry HTML is declared as `source_entry` in its
   // template.html-video.yaml — some templates use `source/index.html`,
   // others a top-level `index.html`. The /api/templates response now
   // surfaces this field; fall back to `index.html` only if it's missing.
-  const entry = t?.source_entry;
+  const entry = tmpl?.source_entry;
   return typeof entry === 'string' && entry ? entry : 'index.html';
 }
 
@@ -2986,13 +2984,13 @@ async function renderSettingsAudio(panel) {
       <label class="audio-field">
         <span>${esc(t('settings.audio.region'))}</span>
         <div class="audio-region" id="mm-region">
-          <button type="button" class="st-preset" data-url="https://api.minimax.io/v1">${esc(t('settings.audio.region_intl'))}</button>
-          <button type="button" class="st-preset" data-url="https://api.minimaxi.com/v1">${esc(t('settings.audio.region_cn'))}</button>
+          <button type="button" class="st-preset" data-url="http://192.168.68.18:20128/v1">${esc(t('settings.audio.region_intl'))}</button>
+          <button type="button" class="st-preset" data-url="http://127.0.0.1:20128/v1">${esc(t('settings.audio.region_cn'))}</button>
         </div>
       </label>
       <label class="audio-field">
         <span>${esc(t('settings.audio.base_url'))}</span>
-        <input type="text" id="mm-base-url" placeholder="https://api.minimax.io/v1" autocomplete="off" />
+        <input type="text" id="mm-base-url" placeholder="http://192.168.68.18:20128/v1" autocomplete="off" />
       </label>
       <div class="audio-actions">
         <button class="audio-save primary-action" id="mm-save" style="background:var(--accent);border-color:var(--accent);color:var(--accent-fg)">${esc(t('settings.audio.save'))}</button>
@@ -3010,10 +3008,10 @@ async function renderSettingsAudio(panel) {
 
   const refresh = async () => {
     try {
-      const s = await fetch('/api/config/minimax').then((r) => r.json());
+      const s = await fetch('/api/config/audio').then((r) => r.json()).catch(() => fetch('/api/config/minimax').then(r => r.json()));
       if (s.configured) {
-        const src = s.source === 'env' ? t('settings.audio.source_env') : t('settings.audio.source_config');
-        statusEl.innerHTML = `<span class="agent-status-dot ok"></span>${esc(t('settings.audio.configured', { key: s.maskedKey, source: src }))}`;
+        const src = s.source === 'env' ? t('settings.audio.source_env') : (s.source === 'default' ? '9router' : t('settings.audio.source_config'));
+        statusEl.innerHTML = `<span class="agent-status-dot ok"></span>${esc(t('settings.audio.configured', { key: s.maskedKey || '9router', source: src }))}`;
         if (s.baseUrl) baseInput.value = s.baseUrl;
       } else {
         statusEl.innerHTML = `<span class="agent-status-dot missing"></span>${esc(t('settings.audio.not_configured'))}`;
@@ -3024,10 +3022,6 @@ async function renderSettingsAudio(panel) {
   };
   await refresh();
 
-  // Region quick-pick: fills the Base URL with the correct regional endpoint.
-  // MiniMax keys are region-bound (an api.minimax.io key won't auth against
-  // api.minimaxi.com and vice-versa), so picking the wrong region is the #1
-  // cause of voiceover failures (issue #4).
   panel.querySelectorAll('#mm-region .st-preset').forEach((btn) => {
     btn.onclick = () => {
       baseInput.value = btn.dataset.url;
@@ -3037,10 +3031,9 @@ async function renderSettingsAudio(panel) {
 
   panel.querySelector('#mm-save').onclick = async () => {
     const apiKey = keyInput.value.trim();
-    if (!apiKey) { saveState.textContent = t('settings.audio.need_key'); return; }
     saveState.textContent = t('settings.audio.saving');
     try {
-      const r = await fetch('/api/config/minimax', {
+      const r = await fetch('/api/config/audio', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ apiKey, baseUrl: baseInput.value.trim() }),
@@ -3055,7 +3048,7 @@ async function renderSettingsAudio(panel) {
   };
 
   panel.querySelector('#mm-clear').onclick = async () => {
-    await fetch('/api/config/minimax', { method: 'DELETE' });
+    await fetch('/api/config/audio', { method: 'DELETE' });
     keyInput.value = '';
     baseInput.value = '';
     saveState.textContent = '';
@@ -3197,6 +3190,10 @@ function renderSettingsLanguage(panel) {
     <h3>${esc(t('settings.language.title'))}</h3>
     <div class="panel-sub">${esc(t('settings.language.subtitle'))}</div>
     <div class="lang-options">
+      <button data-lang="vi" class="${cur === 'vi' ? 'active' : ''}">
+        <div class="lang-name">${esc(t('settings.language.vi'))}</div>
+        <div class="lang-sub">${esc(t('settings.language.vi_sub'))}</div>
+      </button>
       <button data-lang="en" class="${cur === 'en' ? 'active' : ''}">
         <div class="lang-name">${esc(t('settings.language.en'))}</div>
         <div class="lang-sub">${esc(t('settings.language.en_sub'))}</div>
@@ -3232,10 +3229,10 @@ function renderSettingsAbout(panel) {
 
 // ============== utils ==============
 function toast(msg, kind = '') {
-  const t = document.getElementById('toast');
-  t.textContent = msg;
-  t.className = `toast show ${kind}`;
-  setTimeout(() => t.classList.remove('show'), 2500);
+  const toastEl = document.getElementById('toast');
+  toastEl.textContent = msg;
+  toastEl.className = `toast show ${kind}`;
+  setTimeout(() => toastEl.classList.remove('show'), 2500);
 }
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c =>
@@ -3244,14 +3241,14 @@ function esc(s) {
 
 window.addEventListener('error', (e) => {
   console.error('[hv-studio] uncaught:', e.error || e.message);
-  try { toast(`错误：${e.error?.message || e.message}`, 'error'); } catch {}
+  try { toast(`Lỗi: ${e.error?.message || e.message}`, 'error'); } catch {}
 });
 window.addEventListener('unhandledrejection', (e) => {
   console.error('[hv-studio] unhandled rejection:', e.reason);
-  try { toast(`错误：${e.reason?.message || e.reason}`, 'error'); } catch {}
+  try { toast(`Lỗi: ${e.reason?.message || e.reason}`, 'error'); } catch {}
 });
 init().catch((e) => {
   console.error('[hv-studio] init failed:', e);
-  try { toast(`init 失败：${e.message}`, 'error'); } catch {}
+  try { toast(`Khởi tạo thất bại: ${e.message}`, 'error'); } catch {}
 });
 

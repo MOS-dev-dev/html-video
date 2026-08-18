@@ -30,7 +30,9 @@ function resolveAuth(): { token: string; baseUrl: string; model: string } | null
   const token = process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_AUTH_TOKEN || '';
   if (!token) return null;
   const baseUrl = (process.env.ANTHROPIC_BASE_URL || DEFAULT_BASE).replace(/\/+$/, '');
-  const model = process.env[HV_MODEL_ENV] || DEFAULT_MODEL;
+  const is9router = /20128|9router|127\.0\.0\.1|192\.168\./i.test(baseUrl);
+  const defaultModel = is9router ? 'claude' : DEFAULT_MODEL;
+  const model = process.env[HV_MODEL_ENV] || defaultModel;
   return { token, baseUrl, model };
 }
 
@@ -58,16 +60,13 @@ export const anthropicApi: AgentDef = {
     };
   },
 
-  async httpHandler(prompt, _ctx, onEvent, signal) {
+  async httpHandler(prompt, context, onEvent, signal) {
     const auth = resolveAuth();
     if (!auth) {
       onEvent({ type: 'error', message: 'No ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN in env' });
       return { exitCode: -1 };
     }
 
-    // OpenRouter expects bearer tokens via Authorization. The Anthropic
-    // direct API uses x-api-key. We try x-api-key first (works on both)
-    // and let the host respond. OpenRouter accepts x-api-key too.
     const headers: Record<string, string> = {
       'content-type': 'application/json',
       'anthropic-version': '2023-06-01',
@@ -75,7 +74,9 @@ export const anthropicApi: AgentDef = {
       authorization: `Bearer ${auth.token}`,
     };
 
-    const url = `${auth.baseUrl}/v1/messages`;
+    const baseUrlClean = auth.baseUrl.replace(/\/v1\/?$/, '');
+    const url = `${baseUrlClean}/v1/messages`;
+    const modelToUse = context?.model || auth.model;
     let res: Response;
     try {
       res = await fetch(url, {
@@ -83,8 +84,8 @@ export const anthropicApi: AgentDef = {
         headers,
         signal,
         body: JSON.stringify({
-          model: auth.model,
-          max_tokens: 16000,
+          model: modelToUse,
+          max_tokens: 8192,
           stream: true,
           messages: [{ role: 'user', content: prompt }],
         }),
@@ -120,21 +121,30 @@ export const anthropicApi: AgentDef = {
         const events = buf.split('\n\n');
         buf = events.pop() ?? '';
         for (const ev of events) {
-          let dataLine = '';
-          for (const line of ev.split('\n')) {
-            if (line.startsWith('data:')) dataLine = line.slice(5).trim();
-          }
-          if (!dataLine || dataLine === '[DONE]') continue;
+          const trimmed = ev.trim();
+          if (!trimmed) continue;
+          const dataIdx = trimmed.indexOf('data:');
+          if (dataIdx === -1) continue;
+          const dataStr = trimmed.slice(dataIdx + 5).trim();
+          if (!dataStr || dataStr === '[DONE]') continue;
           try {
-            const parsed = JSON.parse(dataLine) as { type?: string; delta?: { type?: string; text?: string }; error?: { message?: string } };
+            const parsed = JSON.parse(dataStr) as { type?: string; delta?: { type?: string; text?: string }; error?: { message?: string } };
             if (parsed.type === 'content_block_delta' && parsed.delta?.type === 'text_delta' && parsed.delta.text) {
               onEvent({ type: 'text', chunk: parsed.delta.text });
             } else if (parsed.type === 'error' && parsed.error?.message) {
               onEvent({ type: 'error', message: parsed.error.message });
             }
-            // ignore message_start / content_block_start / message_delta / ping etc
           } catch {
-            /* malformed line — skip */
+            for (const line of trimmed.split('\n')) {
+              if (line.startsWith('data:')) {
+                try {
+                  const p = JSON.parse(line.slice(5).trim());
+                  if (p.type === 'content_block_delta' && p.delta?.type === 'text_delta' && p.delta.text) {
+                    onEvent({ type: 'text', chunk: p.delta.text });
+                  }
+                } catch {}
+              }
+            }
           }
         }
       }

@@ -19,3 +19,11 @@ export {
   generateMusic,
 } from './minimax.js';
 export type { MinimaxCredentials, MinimaxAudioResult } from './minimax.js';
+export {
+  resolveEdgeTtsCredentials,
+  generateEdgeTts,
+  EDGE_TTS_VOICES,
+  EDGE_TTS_DEFAULT_BASE_URL,
+} from './edge-tts.js';
+export type { EdgeTtsCredentials, EdgeTtsVoice, AudioResult } from './edge-tts.js';
+export { resolveFfmpegPath } from './ffmpeg.js';

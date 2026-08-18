@@ -192,17 +192,20 @@ cli
 cli
   .command('studio', 'Launch the project studio in the browser')
   .option('--port <n>', 'Port (default 3071)', { default: 3071 })
+  .option('--host <ip>', 'Host interface (default 0.0.0.0)', { default: '0.0.0.0' })
   .action(async (opts: any) => {
     setJsonMode(!!opts.json);
     const ctx = await bootstrap({ cwd: opts.cwd });
-    const handle = await startStudioServer(ctx, Number(opts.port));
+    const host = opts.host || '0.0.0.0';
+    const handle = await startStudioServer(ctx, Number(opts.port), host);
     ok({
       url: handle.url,
       port: handle.port,
+      host,
       pid: process.pid,
       project_count: (await ctx.orchestrator.list()).length,
       template_count: ctx.templates.list().length,
-      note: 'Studio running. Press Ctrl+C to stop.',
+      note: 'Studio running on LAN. Press Ctrl+C to stop.',
     });
     process.on('SIGINT', () => {
       handle.close();

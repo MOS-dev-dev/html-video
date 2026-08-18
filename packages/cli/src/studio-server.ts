@@ -5,13 +5,13 @@
 
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { readFile, copyFile, mkdir } from 'node:fs/promises';
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, statSync, createReadStream } from 'node:fs';
 import { dirname, extname, join, resolve, basename } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import type { CliContext } from './context.js';
-import { AssetStore, generateTts, generateMusic } from '@html-video/core';
+import { AssetStore, generateTts, generateMusic, generateEdgeTts } from '@html-video/core';
 import { extractUrls, fetchSource } from './fetch-source.js';
 import { detectAll, findAgent, spawnAgent } from '@html-video/runtime';
 
@@ -47,10 +47,92 @@ function resolveUiRoot(): string {
   return candidates[0]!;
 }
 
-export async function startStudioServer(ctx: CliContext, port: number): Promise<StudioHandle> {
+interface TaskProgress {
+  projectId: string;
+  projectName: string;
+  stage: string;
+  percent: number;
+  message: string;
+  logs: string[];
+  status: 'running' | 'completed' | 'failed';
+  videoUrl?: string | null;
+  downloadUrl?: string | null;
+  outputPath?: string | null;
+  error?: string | null;
+  startedAt: number;
+  updatedAt: number;
+}
+
+const PROJECT_PROGRESS = new Map<string, TaskProgress>();
+
+function updateTaskProgress(
+  projectId: string,
+  projectName: string,
+  stage: string,
+  percent: number,
+  message: string,
+  webhookUrl?: string,
+  extra?: Partial<TaskProgress>,
+) {
+  let p = PROJECT_PROGRESS.get(projectId);
+  if (!p) {
+    p = {
+      projectId,
+      projectName,
+      stage,
+      percent,
+      message,
+      logs: [],
+      status: 'running',
+      startedAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    PROJECT_PROGRESS.set(projectId, p);
+  }
+  p.stage = stage;
+  p.percent = percent;
+  p.message = message;
+  p.updatedAt = Date.now();
+  if (message) p.logs.push(`[${new Date().toLocaleTimeString()}] ${message}`);
+  if (p.logs.length > 50) p.logs.shift();
+  if (extra) Object.assign(p, extra);
+
+  if (webhookUrl) {
+    fetch(webhookUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        event: 'progress_update',
+        project_id: projectId,
+        project_name: projectName,
+        stage: p.stage,
+        percent: p.percent,
+        message: p.message,
+        status: p.status,
+        video_url: p.videoUrl,
+        download_url: p.downloadUrl,
+        output_path: p.outputPath,
+        error: p.error,
+        updated_at: p.updatedAt,
+      }),
+    }).catch(() => { /* webhook unreachable */ });
+  }
+}
+
+export async function startStudioServer(ctx: CliContext, port: number, host = '0.0.0.0'): Promise<StudioHandle> {
   const uiRoot = resolveUiRoot();
 
   const server = createServer(async (req, res) => {
+    // Enable CORS for LAN access and remote AI agents
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Accept');
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
     try {
       if (!req.url) {
         res.writeHead(400);
@@ -61,6 +143,12 @@ export async function startStudioServer(ctx: CliContext, port: number): Promise<
       const m = req.method ?? 'GET';
 
       // ============== API ==============
+
+      // List all running / recent tasks and progress
+      if (url.pathname === '/api/tasks' && m === 'GET') {
+        const tasks = Array.from(PROJECT_PROGRESS.values()).sort((a, b) => b.updatedAt - a.updatedAt);
+        return json(res, 200, { tasks });
+      }
 
       // List projects
       if (url.pathname === '/api/projects' && m === 'GET') {
@@ -77,6 +165,324 @@ export async function startStudioServer(ctx: CliContext, port: number): Promise<
           preferences: (body.preferences as Record<string, unknown>) ?? {},
         });
         return json(res, 200, { project });
+      }
+
+      // Check specific project progress
+      const progressMatch = url.pathname.match(/^\/api\/projects\/([^/]+)\/progress$/);
+      if (progressMatch && progressMatch[1] && m === 'GET') {
+        const pId = progressMatch[1];
+        const prog = PROJECT_PROGRESS.get(pId);
+        const project = await ctx.orchestrator.load(pId).catch(() => null);
+        if (!prog && !project) {
+          return json(res, 404, { error: 'Project not found' });
+        }
+        return json(res, 200, {
+          ok: true,
+          project_id: pId,
+          project_name: prog?.projectName || project?.name || 'Project',
+          stage: prog?.stage || (project?.lastOutputMp4Path ? 'completed' : 'idle'),
+          percent: prog?.percent || (project?.lastOutputMp4Path ? 100 : 0),
+          message: prog?.message || (project?.lastOutputMp4Path ? 'Render MP4 hoàn tất' : 'Chờ thực thi'),
+          status: prog?.status || (project?.lastOutputMp4Path ? 'completed' : 'idle'),
+          logs: prog?.logs || [],
+          has_mp4: !!project?.lastOutputMp4Path,
+          video_url: project?.lastOutputMp4Path ? `http://${req.headers.host || '127.0.0.1:3071'}/api/projects/${pId}/video.mp4` : null,
+          download_url: project?.lastOutputMp4Path ? `http://${req.headers.host || '127.0.0.1:3071'}/api/projects/${pId}/download` : null,
+          preview_url: `http://${req.headers.host || '127.0.0.1:3071'}/preview/${pId}`,
+          updated_at: prog?.updatedAt || Date.now(),
+        });
+      }
+
+      // ============== Autopilot (One-Shot End-to-End API) ==============
+      if (url.pathname === '/api/projects/autopilot' && m === 'POST') {
+        const body = (await readBody(req)) as {
+          name?: string;
+          url?: string;
+          prompt?: string;
+          type?: string;
+          style?: string;
+          templateId?: string;
+          aspect?: string;
+          perFrameSec?: number;
+          frameCount?: number;
+          autoNarration?: boolean;
+          voiceId?: string;
+          autoExport?: boolean;
+          agentId?: string;
+          agentModel?: string;
+          webhook_url?: string;
+          callback_url?: string;
+        };
+
+        const webhookUrl = body.webhook_url || body.callback_url;
+        const wantsStream = (req.headers.accept ?? '').includes('text/event-stream');
+        let sse: (obj: unknown) => void = () => {};
+        if (wantsStream) {
+          res.writeHead(200, {
+            'content-type': 'text/event-stream; charset=utf-8',
+            'cache-control': 'no-cache',
+            connection: 'keep-alive',
+          });
+          sse = (obj: unknown) => {
+            try { if (!res.writableEnded) res.write(`data: ${JSON.stringify(obj)}\n\n`); }
+            catch { /* client gone */ }
+          };
+        }
+
+        let currentProjectId = '';
+        let currentProjectName = '';
+
+        try {
+          // 1. Create project
+          const projectName = (body.name || '').trim() || (body.url ? `Video từ ${body.url.slice(0, 30)}` : 'Video Autopilot');
+          currentProjectName = projectName;
+          const project = await ctx.orchestrator.create({
+            name: projectName,
+            intent: body.prompt || body.url || 'Autopilot generation',
+            preferences: {},
+          });
+          const projectId = project.id;
+          currentProjectId = projectId;
+          const projectDir = await ctx.projects.ensureDir(projectId);
+
+          updateTaskProgress(projectId, projectName, 'init', 5, 'Bắt đầu khởi tạo dự án…', webhookUrl);
+          sse({ type: 'autopilot_started', stage: 'init', project_id: projectId });
+
+          // Resolve agent
+          const detected = await detectAll();
+          const ready = detected.filter((a) => a.available && a.id !== 'amr');
+          const apiReady = ready.find((a) => a.id === 'anthropic-api');
+          const agentId = body.agentId || project.agentId || apiReady?.id || ready.find((a) => a.id !== 'anthropic-api')?.id || 'anthropic-api';
+          const agentDef = findAgent(agentId);
+          if (!agentDef) throw new Error(`Agent "${agentId}" not found`);
+          const agentModel = body.agentModel || undefined;
+
+          // Attachments
+          const attachments: Attachment[] = [];
+          const inputUrl = (body.url || '').trim();
+          const inputPrompt = (body.prompt || '').trim();
+
+          // 2. Fetch URL source material if provided
+          if (inputUrl) {
+            updateTaskProgress(projectId, projectName, 'fetch_source', 15, `Đang cào dữ liệu từ ${inputUrl}…`, webhookUrl);
+            sse({ type: 'autopilot_progress', stage: 'fetch_source', message: `Đang cào dữ liệu từ ${inputUrl}…` });
+            try {
+              const src = await fetchSource(inputUrl);
+              const label = src.kind === 'repo' ? 'GitHub repo' : 'Web article';
+              const updated = await ctx.orchestrator.addInlineAsset(
+                projectId,
+                src.markdown,
+                'text',
+                `${label}: ${src.title || inputUrl}`,
+              );
+              const asset = updated.assets[updated.assets.length - 1];
+              if (asset?.path) {
+                let host = inputUrl;
+                try { host = new URL(inputUrl).hostname; } catch { /* ignore */ }
+                attachments.push({
+                  path: asset.path,
+                  kind: 'text',
+                  filename: `${host}.md`,
+                  size: src.markdown.length,
+                  inlineText: src.markdown,
+                });
+              }
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              process.stderr.write(`[autopilot] fetch ${inputUrl} warning: ${msg}\n`);
+            }
+          }
+
+          // Format parameters
+          const pickedType = body.type || 'Giải thích / Giới thiệu sản phẩm (Explainer / Demo)';
+          const pickedStyle = body.style || 'Hiện đại, tối giản, chuyển động mượt mà (Modern Minimalist)';
+          const aspectLabel = body.aspect || '9:16 (Story / TikTok / Reels)';
+          const perFrameDurationSec = Math.max(2, Number(body.perFrameSec) || 5);
+          const frameCountReq = Math.max(2, Math.min(10, Number(body.frameCount) || 4));
+
+          let tmpl: import('@html-video/core').TemplateMetadata | null = null;
+          if (body.templateId) {
+            tmpl = ctx.templates.get(body.templateId) ?? null;
+            if (tmpl) {
+              await ctx.orchestrator.setTemplate(projectId, tmpl.id);
+            }
+          }
+
+          const inputs: PhaseInputs = {
+            pickedType,
+            pickedStyle,
+            contentTurns: inputPrompt ? [inputPrompt] : (inputUrl ? [`Nội dung từ ${inputUrl}`] : ['Tạo video ấn tượng']),
+            collected: {
+              aspect: aspectLabel,
+              per_frame: String(perFrameDurationSec),
+              frame_count: String(frameCountReq),
+              duration: String(perFrameDurationSec * frameCountReq),
+            },
+          };
+
+          // 3. Generate ContentGraph & HTML Frames
+          updateTaskProgress(projectId, projectName, 'generate_frames', 35, `Đang tạo ${frameCountReq} phân cảnh (${pickedStyle})…`, webhookUrl);
+          sse({ type: 'autopilot_progress', stage: 'generate_frames', message: `Đang tạo ${frameCountReq} phân cảnh (${pickedStyle})…` });
+
+          await runSplitMultiFrameGenerate({
+            ctx,
+            projectId,
+            projectDir,
+            agentDef,
+            agentModel,
+            tmpl,
+            priorHtml: '',
+            inputs,
+            attachments,
+            openingTopic: inputPrompt || (inputUrl ? `Video giới thiệu ${inputUrl}` : projectName),
+            onProgress: (msg) => {
+              updateTaskProgress(projectId, projectName, 'frame_progress', 45, msg, webhookUrl);
+              sse({ type: 'autopilot_progress', stage: 'frame_progress', message: msg });
+            },
+            onSse: (ev) => sse({ type: 'autopilot_sse', event: ev }),
+          });
+
+          // 4. Auto-draft narration & Edge-TTS audio
+          let narrationText = '';
+          const narrationByFrame: Record<string, string> = {};
+          let narrationAssetId: string | undefined;
+
+          if (body.autoNarration !== false) {
+            updateTaskProgress(projectId, projectName, 'draft_narration', 60, 'AI đang soạn kịch bản thuyết minh tiếng Việt…', webhookUrl);
+            sse({ type: 'autopilot_progress', stage: 'draft_narration', message: 'AI đang soạn kịch bản thuyết minh tiếng Việt…' });
+
+            const graph = await ctx.orchestrator.readContentGraph(projectId);
+            if (graph && Array.isArray(graph.nodes) && graph.nodes.length > 0) {
+              const allFrames = graph.nodes.map((n, i) => ({
+                id: n.id,
+                idx: i,
+                text: ((n.kind === 'text' ? (n as { text?: string }).text : undefined) ?? n.label ?? n.id).replace(/\n/g, ' ').slice(0, 240),
+              }));
+              const frameLines = allFrames.map((f) => `${f.idx + 1}. ${f.text}`).join('\n');
+
+              const draftPrompt = [
+                `Write a spoken NARRATION script for this ${allFrames.length}-frame video in Vietnamese — ONE line per frame, IN FRAME ORDER.`,
+                ``,
+                `Frames (in order):`,
+                frameLines,
+                ``,
+                graph.synopsis ? `Synopsis: ${graph.synopsis}` : '',
+                ``,
+                `Rules:`,
+                `- Output EXACTLY ${allFrames.length} lines, one per frame, in Vietnamese, in the SAME order. Line 1 narrates frame 1, etc.`,
+                `- Each line is ONE short, lively, natural spoken sentence about THAT specific frame's content.`,
+                `- Flow smoothly as a continuous voiceover narration.`,
+                `- Vietnamese plain text only: one sentence per line, no numbering, bullets, blank lines, quotes, or markdown.`,
+              ].join('\n');
+
+              const draftRaw = (await callAgentSimple(agentDef, draftPrompt, projectDir, agentModel)).trim();
+              const lines = draftRaw.split('\n').map((l) => l.replace(/^\s*(?:\d+[.)、]|[-*•])\s*/, '').trim()).filter((l) => l.length > 0);
+              allFrames.forEach((f, i) => { if (lines[i]) narrationByFrame[f.id] = lines[i]!; });
+
+              narrationText = Object.values(narrationByFrame).join(' ');
+              if (!narrationText) narrationText = lines.join(' ') || 'Chào mừng bạn đến với video.';
+
+              // Synthesize Edge-TTS
+              const voiceId = (body.voiceId || '').trim() || 'vi-VN-HoaiMyNeural';
+              updateTaskProgress(projectId, projectName, 'synthesize_speech', 75, `Đang tổng hợp giọng đọc Edge-TTS (${voiceId})…`, webhookUrl);
+              sse({ type: 'autopilot_progress', stage: 'synthesize_speech', message: `Đang tổng hợp giọng đọc Edge-TTS (${voiceId})…` });
+
+              const edgeCreds = ctx.mediaConfig.resolveEdgeTts();
+              const nar = await generateEdgeTts({
+                text: narrationText,
+                voiceId,
+                creds: edgeCreds,
+              });
+
+              const { asset } = await ctx.orchestrator.addBufferAsset(
+                projectId,
+                nar.bytes,
+                nar.ext,
+                `thuyết minh · ${narrationText.slice(0, 60)}`,
+              );
+              narrationAssetId = asset.id;
+
+              const freshProj = await ctx.orchestrator.load(projectId);
+              freshProj.soundtrack = {
+                ...(freshProj.soundtrack ?? {}),
+                narrationAssetId: asset.id,
+                narrationText,
+                narrationByFrame,
+              };
+              await ctx.projects.save(freshProj);
+            }
+          }
+
+          // 5. Export MP4
+          let outputPath: string | null = null;
+          if (body.autoExport !== false) {
+            updateTaskProgress(projectId, projectName, 'export_mp4', 85, 'Đang ghi hình và xuất video MP4 với FFmpeg…', webhookUrl);
+            sse({ type: 'autopilot_progress', stage: 'export_mp4', message: 'Đang ghi hình và xuất video MP4 với FFmpeg…' });
+            const exp = await ctx.orchestrator.exportMp4({
+              projectId,
+              onProgress: (pct, stage) => {
+                const scaledPct = Math.round(85 + (pct * 0.14));
+                updateTaskProgress(projectId, projectName, 'export_progress', scaledPct, `Ghi hình: ${stage} (${pct}%)`, webhookUrl);
+                sse({ type: 'autopilot_progress', stage: 'export_progress', pct, stage_name: stage });
+              },
+            });
+            outputPath = exp.outputPath;
+          }
+
+          const finalProject = await ctx.orchestrator.load(projectId);
+          const totalDurationSec = (finalProject.frames ?? []).reduce((acc, f) => acc + (f.durationSec ?? 0), 0) || (perFrameDurationSec * frameCountReq);
+
+          const reqHost = req.headers.host || '127.0.0.1:3071';
+          const proto = req.headers['x-forwarded-proto'] || 'http';
+          const baseUrl = `${proto}://${reqHost}`;
+          const videoUrl = outputPath ? `${baseUrl}/api/projects/${projectId}/video.mp4` : null;
+          const downloadUrl = outputPath ? `${baseUrl}/api/projects/${projectId}/download` : null;
+          const previewFullUrl = `${baseUrl}/preview/${projectId}`;
+
+          updateTaskProgress(projectId, projectName, 'completed', 100, 'Tạo video thành công!', webhookUrl, {
+            status: 'completed',
+            videoUrl,
+            downloadUrl,
+            outputPath,
+          });
+
+          const responseData = {
+            ok: true,
+            project_id: projectId,
+            project_name: finalProject.name,
+            output_path: outputPath,
+            video_url: videoUrl,
+            download_url: downloadUrl,
+            narration_text: narrationText,
+            narration_by_frame: narrationByFrame,
+            duration_sec: totalDurationSec,
+            frame_count: (finalProject.frames ?? []).length || frameCountReq,
+            preview_url: previewFullUrl,
+          };
+
+          if (wantsStream) {
+            sse({ type: 'autopilot_done', ...responseData });
+            res.end();
+            return;
+          } else {
+            return json(res, 200, responseData);
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          process.stderr.write(`[autopilot] failed: ${msg}\n`);
+          if (currentProjectId) {
+            updateTaskProgress(currentProjectId, currentProjectName, 'failed', 0, `Lỗi: ${msg}`, webhookUrl, {
+              status: 'failed',
+              error: msg,
+            });
+          }
+          if (wantsStream) {
+            sse({ type: 'autopilot_failed', error: msg });
+            res.end();
+            return;
+          }
+          return json(res, 500, { error: msg });
+        }
       }
 
       // Get / update / delete single project
@@ -408,6 +814,46 @@ export async function startStudioServer(ctx: CliContext, port: number): Promise<
         return;
       }
 
+      // Stream / Download exported video MP4 (for remote AI agents or LAN clients)
+      const videoMatch = url.pathname.match(/^\/api\/projects\/([^/]+)\/(video(\.mp4)?|download)$/i);
+      if (videoMatch && videoMatch[1] && m === 'GET') {
+        const projectId = videoMatch[1];
+        const project = await ctx.orchestrator.load(projectId);
+        const target = project.lastOutputMp4Path;
+        if (!target || !existsSync(target)) {
+          return json(res, 404, { error: 'No exported MP4 video found for this project. Export first.' });
+        }
+        const stat = statSync(target);
+        const isDownload = url.pathname.endsWith('/download');
+        const disposition = isDownload ? 'attachment' : 'inline';
+        const range = req.headers.range;
+        if (range) {
+          const parts = range.replace(/bytes=/, '').split('-');
+          const start = parseInt(parts[0]!, 10);
+          const end = parts[1] ? parseInt(parts[1]!, 10) : stat.size - 1;
+          const chunksize = end - start + 1;
+          res.writeHead(206, {
+            'content-range': `bytes ${start}-${end}/${stat.size}`,
+            'accept-ranges': 'bytes',
+            'content-length': chunksize,
+            'content-type': 'video/mp4',
+            'content-disposition': `${disposition}; filename="${basename(target)}"`,
+            'access-control-allow-origin': '*',
+          });
+          const stream = createReadStream(target, { start, end });
+          return stream.pipe(res);
+        } else {
+          res.writeHead(200, {
+            'content-length': stat.size,
+            'content-type': 'video/mp4',
+            'content-disposition': `${disposition}; filename="${basename(target)}"`,
+            'access-control-allow-origin': '*',
+          });
+          const stream = createReadStream(target);
+          return stream.pipe(res);
+        }
+      }
+
       // Generate soundtrack: background music (MiniMax music_generation) and/or
       // narration (MiniMax t2a_v2). Streams SSE progress like export. The
       // generated MP3s are stored as project assets; their ids land in
@@ -433,29 +879,29 @@ export async function startStudioServer(ctx: CliContext, port: number): Promise<
         };
         try {
           sse({ type: 'audio_started' });
-          const creds = ctx.mediaConfig.resolveMinimax();
-          if (!creds) {
-            sse({
-              type: 'audio_failed',
-              message:
-                'MiniMax API key not configured — add it in Settings → Audio (or set OD_MINIMAX_API_KEY).',
-            });
-            res.end();
-            return;
-          }
 
           const project = await ctx.orchestrator.load(projectId);
           const soundtrack = { ...(project.soundtrack ?? {}) };
           const wantMusic = !!body.music?.prompt?.trim();
           const wantNarration = !!body.narration?.text?.trim();
           if (!wantMusic && !wantNarration) {
-            sse({ type: 'audio_failed', message: 'Nothing to generate — provide a music prompt and/or narration text.' });
+            sse({ type: 'audio_failed', message: 'Không có nội dung để tạo — vui lòng nhập mô tả nhạc hoặc lời thuyết minh.' });
             res.end();
             return;
           }
 
           if (wantMusic) {
-            sse({ type: 'audio_progress', stage: 'music', message: 'generating background music…' });
+            const creds = ctx.mediaConfig.resolveMinimax();
+            if (!creds) {
+              sse({
+                type: 'audio_failed',
+                message:
+                  'Chưa cấu hình API key cho nhạc nền — hãy thêm vào Cài đặt → Âm thanh.',
+              });
+              res.end();
+              return;
+            }
+            sse({ type: 'audio_progress', stage: 'music', message: 'đang tạo nhạc nền…' });
             const music = await generateMusic({
               prompt: body.music!.prompt!.trim(),
               instrumental: body.music!.instrumental ?? true,
@@ -465,7 +911,7 @@ export async function startStudioServer(ctx: CliContext, port: number): Promise<
               projectId,
               music.bytes,
               music.ext,
-              `background music · ${body.music!.prompt!.trim().slice(0, 60)}`,
+              `nhạc nền · ${body.music!.prompt!.trim().slice(0, 60)}`,
             );
             soundtrack.musicAssetId = asset.id;
             soundtrack.musicPrompt = body.music!.prompt!.trim();
@@ -474,18 +920,18 @@ export async function startStudioServer(ctx: CliContext, port: number): Promise<
           }
 
           if (wantNarration) {
-            sse({ type: 'audio_progress', stage: 'narration', message: 'generating narration…' });
-            const nar = await generateTts({
+            sse({ type: 'audio_progress', stage: 'narration', message: 'đang tổng hợp giọng đọc Edge-TTS…' });
+            const edgeCreds = ctx.mediaConfig.resolveEdgeTts();
+            const nar = await generateEdgeTts({
               text: body.narration!.text!.trim(),
-              ...(body.narration!.voiceId !== undefined && { voiceId: body.narration!.voiceId }),
-              ...(body.narration!.languageBoost !== undefined && { languageBoost: body.narration!.languageBoost }),
-              creds,
+              voiceId: body.narration!.voiceId || 'vi-VN-HoaiMyNeural',
+              creds: edgeCreds,
             });
             const { asset } = await ctx.orchestrator.addBufferAsset(
               projectId,
               nar.bytes,
               nar.ext,
-              `narration · ${body.narration!.text!.trim().slice(0, 60)}`,
+              `thuyết minh · ${body.narration!.text!.trim().slice(0, 60)}`,
             );
             soundtrack.narrationAssetId = asset.id;
             soundtrack.narrationText = body.narration!.text!.trim();
@@ -630,6 +1076,20 @@ export async function startStudioServer(ctx: CliContext, port: number): Promise<
       if (url.pathname === '/api/config/minimax' && m === 'DELETE') {
         ctx.mediaConfig.clearMinimax();
         return json(res, 200, ctx.mediaConfig.getMinimaxStatus());
+      }
+
+      // Edge-TTS audio API config (9router)
+      if (url.pathname === '/api/config/audio' && m === 'GET') {
+        return json(res, 200, ctx.mediaConfig.getEdgeTtsStatus());
+      }
+      if (url.pathname === '/api/config/audio' && m === 'POST') {
+        const body = (await readBody(req)) as { apiKey?: string; baseUrl?: string };
+        ctx.mediaConfig.setEdgeTts((body.apiKey ?? '').trim(), body.baseUrl);
+        return json(res, 200, ctx.mediaConfig.getEdgeTtsStatus());
+      }
+      if (url.pathname === '/api/config/audio' && m === 'DELETE') {
+        ctx.mediaConfig.clearEdgeTts();
+        return json(res, 200, ctx.mediaConfig.getEdgeTtsStatus());
       }
 
       // Agents (detected on each call; cheap thanks to the in-process cache)
@@ -1278,8 +1738,8 @@ export async function startStudioServer(ctx: CliContext, port: number): Promise<
         const MIN = 2;
         // Keep total duration, but if there isn't enough to give every frame the
         // minimum at its char-share, scale the total up so MIN is always honored
-        // (≈0.18s of speech per character is a comfortable narration pace).
-        const SEC_PER_CHAR = 0.18;
+        // Realistic Edge-TTS speech rate is ~16 chars/sec (0.06s/char)
+        const SEC_PER_CHAR = 0.06;
         const currentTotal = graph.nodes.reduce((s, n) => s + (n.durationSec ?? MIN), 0);
         const neededForSpeech = Math.ceil(totalChars * SEC_PER_CHAR);
         const total = Math.max(currentTotal, neededForSpeech, MIN * graph.nodes.length);
@@ -1445,12 +1905,18 @@ export async function startStudioServer(ctx: CliContext, port: number): Promise<
     }
   });
 
+  // Keep connections alive during multi-minute video renders
+  server.requestTimeout = 0;
+  server.headersTimeout = 0;
+  server.keepAliveTimeout = 600000;
+  server.timeout = 0;
+
   return new Promise((resolveFn) => {
-    server.listen(port, '127.0.0.1', () => {
+    server.listen(port, host, () => {
       const addr = server.address();
       const actualPort = typeof addr === 'object' && addr ? addr.port : port;
       resolveFn({
-        url: `http://127.0.0.1:${actualPort}`,
+        url: `http://${host === '0.0.0.0' ? '0.0.0.0' : host}:${actualPort}`,
         port: actualPort,
         close: () => server.close(),
       });
@@ -1861,7 +2327,7 @@ type ConvPhase =
 
 /** Did the user pick the "choose from design templates" style option? */
 function isFromTemplateStyle(style: string): boolean {
-  return /^从设计模板选|design template|pick.*template|from template/i.test(style.trim());
+  return /^Từ mẫu thiết kế có sẵn|Tôi đã chọn mẫu|从设计模板选|design template|pick.*template|from template/i.test(style.trim());
 }
 
 interface PhaseInputs {
@@ -1894,59 +2360,32 @@ function detectPhase(
   }
   if (trimmed === '[hv-confirm:generate]') {
     inputs.collected = lastFormSubmission(history);
-    inputs.pickedType = lastCardPickByPhase(history, 'type');
-    inputs.pickedStyle = lastCardPickByPhase(history, 'style') ?? '';
-    inputs.contentTurns = collectContentTurns(history);
     return { phase: 'generate', inputs };
   }
   if (trimmed === '[hv-confirm:edit]') {
-    inputs.collected = lastFormSubmission(history);
-    return { phase: 'format-edit', inputs };
+    return { phase: 'format-edit', inputs: { collected: lastFormSubmission(history) } };
   }
 
-  // Free-text format reply rescue (issue #2): if the previous assistant turn
-  // was asking for format params (whether it rendered the hv-form card or — as
-  // the model sometimes does — just asked in prose), and this user turn parses
-  // as a format answer, treat it like a card submit and advance to confirm.
-  // This stops the loop where a typed "16:9 横屏 / 5s / 10" goes unrecognised
-  // and the flow re-asks the same params in a different shape.
-  if (!hadGenerationYet(history) && lastAssistantAskedFormat(history)) {
-    const parsed = parseFormatReply(trimmed);
-    if (parsed) {
-      // Merge over any earlier card submit so partial typed answers keep
-      // the defaults the user already had.
-      inputs.collected = { ...(lastFormSubmission(history) ?? {}), ...parsed };
-      return { phase: 'confirm', inputs };
-    }
-  }
-
-  // Post-generation iteration. Previously ANY message after a generation was
-  // forced to phase 'iterate', which only ever did a vague single-frame rewrite
-  // of preview.html — so "换个风格" / "改内容" looked like nothing happened
-  // (the user's recurring "后面的指令好像都没用了"). Instead, run a small
-  // card-driven sub-flow: a vague "改一下" pops an edit-menu (change style /
-  // content / duration); picking an option re-uses the existing style / content
-  // / format cards; the final regeneration is based on the existing storyboard.
+  // If the conversation already had a successful generation, ANY follow-up chat
+  // is an ITERATION turn — either an in-place tweak (style / duration / prompt)
+  // or a full rebuild. It should NOT re-run the opener / type-pick flow.
   if (hadGenerationYet(history)) {
+    // Check if the user is answering a sub-flow card that was emitted post-generation.
     const last = lastAssistantCardWithMeta(history);
-    // Mid-iteration: the user is answering one of the edit sub-flow cards.
     if (last?.metaPhase === 'edit-menu') {
-      // Route the menu choice. Match by label keywords (works for clicks, which
-      // send the option label, and for free text).
-      if (/风格|style|视觉|配色|换个?样子/i.test(trimmed)) {
+      if (/风格|style|phong cách/i.test(trimmed)) {
         inputs.pickedType = lastCardPickByPhase(history, 'type');
         return { phase: 'style', inputs, postGen: true };
       }
-      if (/时长|时间|duration|长度|快|慢|秒|节奏/i.test(trimmed)) {
+      if (/内容|content|nội dung|chủ đề/i.test(trimmed)) {
+        inputs.pickedType = lastCardPickByPhase(history, 'type');
+        return { phase: 'content', inputs, postGen: true };
+      }
+      if (/时长|duration|thời lượng|thời gian/i.test(trimmed)) {
         inputs.pickedType = lastCardPickByPhase(history, 'type');
         return { phase: 'format', inputs, postGen: true };
       }
-      // default / "内容 / content / 文案 / 主题 / 重写"
-      inputs.pickedType = lastCardPickByPhase(history, 'type');
-      inputs.contentTurns = collectContentTurns(history);
-      return { phase: 'content', inputs, postGen: true };
     }
-    // The user is answering a re-shown card during iteration.
     if (last?.metaPhase === 'style') {
       inputs.pickedType = lastCardPickByPhase(history, 'type');
       inputs.pickedStyle = trimmed;
@@ -1961,28 +2400,21 @@ function detectPhase(
       inputs.contentTurns = [...collectContentTurns(history), trimmed];
       return { phase: 'iterate-content', inputs, postGen: true };
     }
-    // A fresh post-generation instruction. The DEFAULT is the card-driven
-    // sub-flow, not a single-frame rewrite — a whitelist of trigger phrases was
-    // the bug (e.g. "换个模板重新生成一下" didn't match and silently fell back to
-    // a no-op preview rewrite). So:
-    //   - pinned frame  → single-frame iterate (the user explicitly scoped it).
-    //   - clearly names style / content / duration → jump straight there.
-    //   - everything else (incl. vague "改一下" / "换个模板" / "重新生成") → pop
-    //     the edit-menu and ask, rather than guess or no-op.
+    // A fresh post-generation instruction.
     const pinned = !!focusFrameId;
     if (pinned) {
       return { phase: 'iterate', inputs: { collected: lastFormSubmission(history) } };
     }
     // Direct shortcuts when the instruction is unambiguous about WHAT to change.
-    if (/风格|样式|配色|视觉|主题色|模板|template|style|换个?样子|赛博|极简|杂志|brutal|cyber|swiss/i.test(trimmed)) {
+    if (/phong cách|kiểu dáng|màu sắc|giao diện|màu chủ đạo|mẫu|template|style|đổi kiểu|cyberpunk|minimalist|tối giản|báo chí|brutal|cyber|swiss|风格|样式|配色|视觉|主题色|模板|换个?样子|赛博|极简|杂志/i.test(trimmed)) {
       inputs.pickedType = lastCardPickByPhase(history, 'type');
       return { phase: 'style', inputs, postGen: true };
     }
-    if (/时长|时间|duration|时间长度|节奏|快一点|慢一点|更短|更长|多少秒/i.test(trimmed)) {
+    if (/thời lượng|thời gian|duration|nhịp độ|nhanh hơn|chậm hơn|ngắn hơn|dài hơn|bao nhiêu giây|giây|时长|时间|时间长度|节奏|快一点|慢一点|更短|更长|多少秒/i.test(trimmed)) {
       inputs.pickedType = lastCardPickByPhase(history, 'type');
       return { phase: 'format', inputs, postGen: true };
     }
-    if (/文案|内容|主题|改成|换成|重写|讲|介绍|加.{0,4}(信息|数据|卖点)|text|content|rewrite/i.test(trimmed)) {
+    if (/nội dung|văn bản|chủ đề|đổi thành|viết lại|nói về|giới thiệu|thêm.{0,6}(thông tin|số liệu|tính năng)|text|content|rewrite|文案|内容|主题|改成|换成|重写|讲|介绍|加.{0,4}(信息|数据|卖点)/i.test(trimmed)) {
       inputs.pickedType = lastCardPickByPhase(history, 'type');
       inputs.contentTurns = [...collectContentTurns(history), trimmed].filter((s) => !isControlPhrase(s));
       return { phase: 'iterate-content', inputs, postGen: true };
@@ -1992,7 +2424,6 @@ function detectPhase(
   }
 
   // Walk backwards; what was the most recent CARD with a meta.phase tag?
-  // (Skip empty / warning assistant turns.)
   const prev = lastAssistantCardWithMeta(history);
 
   if (!prev) {
@@ -2003,11 +2434,6 @@ function detectPhase(
   // Last card was an opener type-pick → user just answered with their type.
   if (prev.kind === 'hv-options' && prev.metaPhase === 'type') {
     inputs.pickedType = trimmed;
-    // With source material already attached, there is nothing more to collect —
-    // the article/repo IS the content. Skip the content-question step (which
-    // otherwise stalls: the agent emits a statement, not an interactive card,
-    // and the flow waits forever for a user reply that never comes) and go
-    // straight to format (if a template is picked) or style.
     if (hasSourceMaterial) {
       inputs.contentTurns = collectContentTurns(history);
       return hasTemplate
@@ -2022,8 +2448,6 @@ function detectPhase(
     inputs.pickedType = lastCardPickByPhase(history, 'type');
     inputs.pickedStyle = trimmed;
     inputs.contentTurns = collectContentTurns(history);
-    // "从设计模板选" but no template actually picked → don't silently fall back
-    // to a default look; ask the user to pick one (top-bar) or choose a style.
     if (isFromTemplateStyle(trimmed) && !hasTemplate) {
       return { phase: 'need-template', inputs };
     }
@@ -2035,38 +2459,26 @@ function detectPhase(
     inputs.pickedType = lastCardPickByPhase(history, 'type');
     inputs.contentTurns = collectContentTurns(history);
     // Picked a built-in style instead → use it.
-    if (!isFromTemplateStyle(trimmed) && !/^我已选好模板|继续|done|ready|next$/i.test(trimmed)) {
+    if (!isFromTemplateStyle(trimmed) && !/^(Tôi đã chọn mẫu|tiếp tục|xong|ready|done|next|我已选好模板|继续)$/i.test(trimmed)) {
       inputs.pickedStyle = trimmed;
       return { phase: 'format', inputs };
     }
     // Said "I've picked one / continue": proceed only if a template is now set.
     if (hasTemplate) {
-      inputs.pickedStyle = '从设计模板选';
+      inputs.pickedStyle = 'Từ mẫu thiết kế có sẵn';
       return { phase: 'format', inputs };
     }
     return { phase: 'need-template', inputs }; // still none → ask again
   }
 
   // Last card was content-question (a plain assistant message asking for content).
-  // We detect this by phase metadata in a hidden HTML comment we embed.
   if (prev.kind === 'content-question') {
-    // User is replying to content question. Could be (a) more content, or
-    // (b) a "skip / I'm done" signal.
-    const isSkip = /^(skip|跳过|够了|够|done|next|下一步|ok|好|不知道)$/i.test(trimmed)
+    const isSkip = /^(skip|bỏ qua|qua|xong|đủ rồi|tiếp|tiếp tục|next|ok|oke|được|không biết|跳过|够了|够|done|next|下一步|ok|好|不知道)$/i.test(trimmed)
       || trimmed.length <= 3;
-    // "Free rein" answers — the user is handing the subject's details to the
-    // agent ("随便生成 / 随便发挥 / 你定 / 都行 / 随机"). These should advance the
-    // flow (and pop the style card) just like a skip, instead of being treated
-    // as more content to collect — which left the user stuck re-typing "风格选择".
-    // Substring match (not anchored) with a length guard so it doesn't swallow a
-    // real sentence that merely contains "随便".
     const isFreeRein =
       trimmed.length <= 16 &&
-      /(随便|随机|随意|你定|你来定|你决定|都行|都可以|看着办|自由发挥|发挥|无所谓|任意|随你)/.test(trimmed);
-    // With source material attached there's nothing to collect — advance as
-    // soon as the user says anything (the article already is the content).
+      /(tùy bạn|ngẫu nhiên|tùy ý|sao cũng được|bạn chọn|tự do|tùy chọn|bất kỳ|tự quyết|随便|随机|随意|你定|你来定|你决定|都行|都可以|看着办|自由发挥|发挥|无所谓|任意|随你)/i.test(trimmed);
     if (isSkip || isFreeRein || hasSourceMaterial || hasEnoughContent(history, trimmed)) {
-      // Move forward: style if no template, else format.
       inputs.pickedType = lastCardPickByPhase(history, 'type');
       inputs.contentTurns = [...collectContentTurns(history), trimmed];
       return hasTemplate
@@ -2149,8 +2561,8 @@ function lastCardPickByPhase(history: ChatMessage[], phase: string): string | un
  *  not be collected as content — otherwise they end up as on-screen text. */
 function isControlPhrase(t: string): boolean {
   const s = t.trim().toLowerCase().replace(/[。.!！~\s]+$/u, '');
-  if (s.length > 12) return false; // real content is longer; keep it
-  return /^(继续|继续(刚刚|上次|之前)的?任务|接着|接着(来|做|生成)|下一步|开始(生成)?|生成(吧)?|go|continue|next|start|ok|好的?|行|走|动手|可以|确认)$/u.test(s);
+  if (s.length > 20) return false; // real content is longer; keep it
+  return /^(tiếp tục|tiếp|bắt đầu|bắt đầu tạo|tạo video|tạo|làm tiếp|xác nhận|đồng ý|tiến hành|được|ok|oke|go|continue|next|start|ok|好的?|行|走|动手|可以|确认|继续|接着|下一步|开始|生成)$/iu.test(s);
 }
 
 function collectContentTurns(history: ChatMessage[]): string[] {
@@ -2356,12 +2768,15 @@ function lastTypePick(history: ChatMessage[]): string | undefined {
  * their actual content fenced inline (so HTTP agents that can't read local
  * disk still see it); binary/path-only attachments stay a one-line reference.
  */
-function renderAttachment(a: Attachment): string[] {
+function renderAttachment(a: Attachment, maxLen = 5000): string[] {
   if (a.inlineText) {
+    const txt = a.inlineText.length > maxLen
+      ? a.inlineText.slice(0, maxLen) + '\n... [truncated for brevity]'
+      : a.inlineText;
     return [
       `- [${a.kind}] ${a.filename} — full content below:`,
       '```',
-      a.inlineText,
+      txt,
       '```',
     ];
   }
@@ -2444,7 +2859,7 @@ function parseGraphJsonTolerant(raw: string): unknown {
  *  Inverting the test makes new/renamed multi-frame types default correctly. */
 function isMultiFrameType(pickedType: string): boolean {
   if (!pickedType) return false;
-  const single = /单帧|单画面|标题卡|封面|logo|title.?card|single.?frame|cover|still/i.test(pickedType);
+  const single = /đơn|khung đơn|tiêu đề|bìa|thẻ tiêu đề|logo|title.?card|single.?frame|cover|still|单帧|单画面|标题卡|封面/i.test(pickedType);
   return !single;
 }
 
@@ -2454,13 +2869,13 @@ function buildStylePhasePrompt(pickedType: string): string {
   p.push('```hv-options');
   p.push(JSON.stringify({
     meta: { phase: 'style' },
-    question: '视觉风格怎么定？',
+    question: 'Chọn phong cách hình ảnh mong muốn:',
     options: [
-      { label: 'Cyberpunk glitch',    hint: '霓虹 / 故障感 / 高对比' },
-      { label: 'Swiss minimalist',    hint: '网格 / 无衬线 / 留白' },
-      { label: 'Warm-grain magazine', hint: '纸感 / 衬线 / 暖色' },
-      { label: 'Mono brutalist',      hint: '黑白 / 块状 / 粗体' },
-      { label: '从设计模板选',        hint: '上方挑一个现成模板' },
+      { label: 'Cyberpunk glitch',    hint: 'Ánh đèn neon / hiệu ứng nhiễu / tương phản cao' },
+      { label: 'Swiss minimalist',    hint: 'Bố cục lưới / không chân / khoảng trắng tinh tế' },
+      { label: 'Warm-grain magazine', hint: 'Chất liệu giấy / chữ có chân / tông màu ấm' },
+      { label: 'Mono brutalist',      hint: 'Trắng đen / khối hình mạnh mẽ / chữ đậm' },
+      { label: 'Từ mẫu thiết kế có sẵn', hint: 'Chọn một mẫu thiết kế ở menu trên cùng' },
     ],
     allow_freeform: true,
   }, null, 2));
@@ -2475,18 +2890,10 @@ function buildStylePhasePrompt(pickedType: string): string {
 function buildHtmlGenerationPrompt(args: BuildPromptArgs): string {
   const { tmpl, exampleHtml, priorHtml, history, userText, attachments, openingTopic } = args;
 
-  // When a template is selected, its own source HTML is the style ground truth —
-  // NOT a prior render. Otherwise a project that was previously rendered in some
-  // other look would keep feeding that stale look back in as "the style to draw
-  // from", and the freshly-picked template gets ignored. Only fall back to
-  // priorHtml (iterate-on-last-render) when no template is in play.
   const baseHtml = tmpl
     ? exampleHtml
     : (priorHtml && priorHtml !== exampleHtml ? priorHtml : exampleHtml);
   const trimmed = userText.trim();
-  // A fetched article / repo / uploaded doc carries inlined content — that IS
-  // the topic, so we should not interrogate the user about what the video is
-  // about. The source rides into every phase's prompt via `attachments`.
   const hasSourceMaterial = attachments.some((a) => !!a.inlineText);
   const { phase, inputs } = detectPhase(history, userText, !!tmpl, hasSourceMaterial, args.focusFrameId ?? '');
 
@@ -2497,11 +2904,11 @@ function buildHtmlGenerationPrompt(args: BuildPromptArgs): string {
     em.push('```hv-options');
     em.push(JSON.stringify({
       meta: { phase: 'edit-menu' },
-      question: '想改哪方面？',
+      question: 'Bạn muốn chỉnh sửa phần nào?',
       options: [
-        { label: '🎨 换风格', hint: '保留内容，换一套视觉风格' },
-        { label: '✏️ 改内容', hint: '改文案 / 主题 / 重写脚本' },
-        { label: '⏱️ 改时长', hint: '调整每帧时长 / 节奏' },
+        { label: '🎨 Đổi phong cách', hint: 'Giữ nguyên nội dung, đổi phong cách hình ảnh' },
+        { label: '✏️ Sửa nội dung',   hint: 'Sửa văn bản / chủ đề / viết lại kịch bản' },
+        { label: '⏱️ Đổi thời lượng', hint: 'Điều chỉnh thời lượng từng cảnh / nhịp độ' },
       ],
       allow_freeform: true,
     }, null, 2));
@@ -2524,12 +2931,12 @@ function buildHtmlGenerationPrompt(args: BuildPromptArgs): string {
     opener.push('```hv-options');
     opener.push(JSON.stringify({
       meta: { phase: 'type' },
-      question: '想做哪种内容？',
+      question: 'Bạn muốn tạo dạng nội dung nào?',
       options: [
-        { label: '单帧标题卡',   hint: 'logo / 封面 / 单画面 - 5-10s' },
-        { label: '多帧预告片',   hint: '产品 / 活动 teaser, 3-6 帧' },
-        { label: '数据大字报',   hint: '1-2 个核心数字, 社媒爆款风' },
-        { label: '概念解说短片', hint: '几帧讲清一个 idea / feature' },
+        { label: 'Thẻ tiêu đề đơn',           hint: 'Logo / Bìa / 1 Khung hình - 5-10s' },
+        { label: 'Đoạn giới thiệu nhiều cảnh', hint: 'Teaser sản phẩm / sự kiện, 3-6 khung hình' },
+        { label: 'Báo cáo số liệu',           hint: '1-2 con số trọng tâm, nổi bật mạng xã hội' },
+        { label: 'Video giải thích khái niệm', hint: 'Nhiều cảnh giải thích 1 ý tưởng / tính năng' },
       ],
       allow_freeform: true,
     }, null, 2));
@@ -2551,14 +2958,12 @@ function buildHtmlGenerationPrompt(args: BuildPromptArgs): string {
     const turns = inputs.contentTurns ?? [];
     const p: string[] = [];
 
-    // Source material present → DON'T interrogate. The article/repo content is
-    // the topic; acknowledge it and let the flow advance to style/format.
     if (hasSourceMaterial) {
       p.push(`The user is making a ${pickedType ? `"${pickedType}"` : 'video'} based on the source material below — do NOT ask them what it's about, the content is already provided.`);
       p.push('');
       for (const a of attachments) p.push(...renderAttachment(a));
       p.push('');
-      p.push(`In the user's language, write ONE short line that names the actual topic/title you read from the source and states the video will be built from it (e.g. "好，我读完了《…》这篇文章 — 这就基于它生成。下一步选风格。"). Do NOT ask the user to retype or summarize anything. End with this hidden marker on its own line:`);
+      p.push(`In the user's language, write ONE short line that names the actual topic/title you read from the source and states the video will be built from it (e.g. "Đã tiếp nhận tư liệu — tiến hành tạo video từ nội dung này. Bước tiếp theo chọn phong cách."). Do NOT ask the user to retype or summarize anything. End with this hidden marker on its own line:`);
       p.push('<!-- hv-phase:content-question -->');
       p.push('');
       p.push(`Plain text + the marker only. NO code blocks. NO questions. Do NOT return an empty reply.`);
@@ -2568,29 +2973,25 @@ function buildHtmlGenerationPrompt(args: BuildPromptArgs): string {
     p.push(`The user is making a ${pickedType ? `"${pickedType}"` : 'video'}. Collect concrete content for it via natural conversation — DO NOT emit any code block, hv-options, hv-form, or hv-confirm. End your reply with this hidden marker on its own line so the server knows you're still in the content phase:`);
     p.push('<!-- hv-phase:content-question -->');
     p.push('');
-    p.push(`Goal: surface what the video is ABOUT (topic, brand / project name, headline / tagline, key numbers or data points). The user can answer, partially answer, or say "随便发挥 / skip / 不知道" — accept whatever they give and move on.`);
+    p.push(`Goal: surface what the video is ABOUT (topic, brand / project name, headline / tagline, key numbers or data points). The user can answer, partially answer, or say "tùy bạn / skip" — accept whatever they give and move on.`);
     p.push('');
-    // The user's opening request already names the subject (e.g. "做一个 Open
-    // Design 推广视频"). Lock onto it: don't let a vague follow-up answer like
-    // "随机/随便/anything" silently become a literal NEW topic — that's how a
-    // "promote Open Design" request turned into a probability explainer.
     {
       const openingTopic = history.find((m) => m.role === 'user')?.content?.trim().slice(0, 200);
       if (openingTopic) {
         p.push(`The user's ORIGINAL opening request was: "${openingTopic}". Treat this as the LOCKED subject of the video unless the user clearly asks to change it.`);
-        p.push(`If the user's answer this turn CONTRADICTS or seems unrelated to that subject (e.g. they opened with a product/brand video but now answer with an off-topic word), do NOT silently switch topics. Ask ONE short clarifying question: keep the original subject (with the new word as a detail/example/angle), or genuinely change the subject? Treat vague answers like "随机 / 随便 / anything / 你定 / whatever" as "you decide the details, KEEP the original subject" — never as a literal new topic.`);
+        p.push(`If the user's answer this turn CONTRADICTS or seems unrelated to that subject, ask ONE short clarifying question. Treat vague answers like "tùy bạn / sao cũng được" as "you decide the details, KEEP the original subject" — never as a literal new topic.`);
         p.push('');
       }
     }
     if (turns.length === 0) {
-      p.push(`This is the first content turn. Ask 1–3 short, sharp questions, in the user's language. Keep it under 60 words. Mention they can answer fully, partially, or just say "skip" / "随便".`);
+      p.push(`This is the first content turn. Ask 1–3 short, sharp questions, in the user's language. Keep it under 60 words. Mention they can answer fully, partially, or just say "skip" / "tùy bạn".`);
     } else {
       p.push(`The user has already shared:`);
       for (const t of turns) p.push(`  - ${t.slice(0, 200)}`);
       p.push('');
       p.push(`Two options:`);
       p.push(`- If you still need more info: ask ONE clarifying question and end your reply with the marker on its own line: <!-- hv-phase:content-question -->`);
-      p.push(`- If you have enough: write ONLY a one-line confirmation in the user's language (e.g. "好，我有思路了，下一步是风格。" / "Got it. Next: style."). Do NOT add the marker — the server will advance to style automatically.`);
+      p.push(`- If you have enough: write ONLY a one-line confirmation in the user's language (e.g. "Đã nắm được ý tưởng, tiếp theo là chọn phong cách."). Do NOT add the marker — the server will advance to style automatically.`);
     }
     p.push('');
     p.push(`Reply in plain text. NO code blocks. Do NOT return an empty reply.`);
@@ -2605,17 +3006,17 @@ function buildHtmlGenerationPrompt(args: BuildPromptArgs): string {
   // ---- need-template: user chose "from design template" but hasn't picked one
   if (phase === 'need-template') {
     const p: string[] = [];
-    p.push(`The user chose "从设计模板选" (use a design template) but has NOT selected a template yet. Do NOT generate. Tell them — in their language, ONE short friendly line — to pick a template from the top-bar 模板 / Template dropdown, then offer this card so they can confirm once they've picked, or switch to a built-in style instead. JSON shape EXACTLY — keep "meta" verbatim:`);
+    p.push(`The user chose "Từ mẫu thiết kế có sẵn" (use a design template) but has NOT selected a template yet. Do NOT generate. Tell them — in their language, ONE short friendly line — to pick a template from the top-bar Mẫu / Template dropdown, then offer this card so they can confirm once they've picked, or switch to a built-in style instead. JSON shape EXACTLY — keep "meta" verbatim:`);
     p.push('```hv-options');
     p.push(JSON.stringify({
       meta: { phase: 'need-template' },
-      question: '先在顶部「模板」里选一个模板，选好后点下面继续；或直接选一种内置风格：',
+      question: 'Vui lòng chọn một mẫu ở menu «Mẫu» phía trên rồi bấm tiếp tục, hoặc chọn một phong cách có sẵn:',
       options: [
-        { label: '我已选好模板，继续', hint: '用顶部选中的模板生成' },
-        { label: 'Cyberpunk glitch',   hint: '霓虹 / 故障感 / 高对比' },
-        { label: 'Swiss minimalist',   hint: '网格 / 无衬线 / 留白' },
-        { label: 'Warm-grain magazine',hint: '纸感 / 衬线 / 暖色' },
-        { label: 'Mono brutalist',     hint: '黑白 / 块状 / 粗体' },
+        { label: 'Tôi đã chọn mẫu, tiếp tục', hint: 'Sử dụng mẫu đã chọn ở thanh trên cùng' },
+        { label: 'Cyberpunk glitch',   hint: 'Ánh đèn neon / hiệu ứng nhiễu / tương phản cao' },
+        { label: 'Swiss minimalist',   hint: 'Bố cục lưới / không chân / khoảng trắng tinh tế' },
+        { label: 'Warm-grain magazine',hint: 'Chất liệu giấy / chữ có chân / tông màu ấm' },
+        { label: 'Mono brutalist',     hint: 'Trắng đen / khối hình mạnh mẽ / chữ đậm' },
       ],
       allow_freeform: true,
     }, null, 2));
@@ -2634,11 +3035,9 @@ function buildHtmlGenerationPrompt(args: BuildPromptArgs): string {
       : (inputs.pickedType ?? '');
     const isMulti = !!pickedType && isMultiFrameType(pickedType);
     const defaults = {
-      aspect:      pre.aspect      ?? '16:9 横屏',
+      aspect:      pre.aspect      ?? '16:9 Ngang',
       duration:    pre.duration    ?? (isMulti ? '15' : '5'),
       frame_count: pre.frame_count ?? (isMulti ? '4' : '1'),
-      // Per-frame pacing default 4s — comfortable, avoids the "rushed" feel a
-      // short total ÷ many frames produces. Total is derived from this × frames.
       per_frame:   pre.per_frame   ?? '4',
     };
     const p: string[] = [];
@@ -2647,56 +3046,48 @@ function buildHtmlGenerationPrompt(args: BuildPromptArgs): string {
     } else {
       p.push(`Now ask about format with ONE hv-form card — three segmented controls, no text inputs. JSON shape EXACTLY as shown — keep "meta" verbatim:`);
     }
-    // The card is the ONLY acceptable way to ask this. Asking in prose makes
-    // the user type a free-form answer with no submit marker, which the flow
-    // then fails to recognise and re-asks (issue #2).
     p.push(`IMPORTANT: emit the hv-form card below — do NOT ask for size / duration / frames in plain prose, and do NOT list example answers for the user to type.`);
     p.push('```hv-form');
     p.push(JSON.stringify({
       meta: { phase: 'format' },
-      title: isEdit ? '改一下格式' : (isMulti ? '最后一步：尺寸 / 每帧时长 / 帧数' : '最后一步：选个尺寸 / 时长'),
+      title: isEdit ? 'Điều chỉnh định dạng' : (isMulti ? 'Bước cuối: Tỉ lệ khung hình / Thời lượng mỗi cảnh / Số cảnh' : 'Bước cuối: Chọn kích thước / Thời lượng'),
       fields: [
         {
-          key: 'aspect', label: '画面尺寸', kind: 'buttons', required: true,
+          key: 'aspect', label: 'Tỉ lệ khung hình', kind: 'buttons', required: true,
           default: defaults.aspect,
           options: [
-            { value: '16:9 横屏',     label: '16:9 横屏' },
-            { value: '9:16 手机竖屏', label: '9:16 竖屏' },
-            { value: '1:1 方形',      label: '1:1 方形' },
-            { value: '4:5 小红书',    label: '4:5 小红书' },
+            { value: '16:9 Ngang',        label: '16:9 Ngang' },
+            { value: '9:16 Dọc điện thoại', label: '9:16 Dọc' },
+            { value: '1:1 Vuông',          label: '1:1 Vuông' },
+            { value: '4:5 Mạng xã hội',    label: '4:5 Mạng xã hội' },
           ],
         },
-        // Multi-frame: pace by PER-FRAME duration (total = per_frame × frames,
-        // shown live). Single-frame: just a total duration.
         ...(isMulti
           ? [
               {
-                key: 'per_frame', label: '每帧时长 (秒)', kind: 'buttons', required: true,
+                key: 'per_frame', label: 'Thời lượng mỗi cảnh (giây)', kind: 'buttons', required: true,
                 default: defaults.per_frame,
-                hint: '总时长 = 每帧时长 × 帧数',
+                hint: 'Tổng thời lượng = Thời lượng mỗi cảnh × Số cảnh',
                 options: ['2', '3', '4', '5', '6', '8'].map((v) => ({ value: v, label: `${v}s` })),
               },
               {
-                key: 'frame_count', label: '帧数', kind: 'buttons', required: true,
+                key: 'frame_count', label: 'Số cảnh', kind: 'buttons', required: true,
                 default: defaults.frame_count,
                 options: ['2', '3', '4', '5', '6', '7', '8', '9', '10'].map((v) => ({ value: v, label: v })),
               },
-              // Opt-in: render data frames natively with Remotion (numbers roll,
-              // bars grow) instead of static hyperframes HTML. Default OFF —
-              // Remotion is a user-chosen enhancement, the AI never flips it.
               {
-                key: 'remotion_enhance', label: '⚡ 数据帧用 Remotion', kind: 'buttons', required: false,
-                default: '关',
-                hint: '数据帧用原生 Remotion 渲染（数字滚动 / 柱子生长）；其余帧仍走 Hyperframes',
+                key: 'remotion_enhance', label: '⚡ Dữ liệu động Remotion', kind: 'buttons', required: false,
+                default: 'Tắt',
+                hint: 'Cảnh số liệu được render bằng Remotion (số nhảy / cột tăng); các cảnh khác dùng Hyperframes',
                 options: [
-                  { value: '关', label: '关' },
-                  { value: '开', label: '开 · Remotion' },
+                  { value: 'Tắt', label: 'Tắt' },
+                  { value: 'Bật', label: 'Bật · Remotion' },
                 ],
               },
             ]
           : [
               {
-                key: 'duration', label: '时长 (秒)', kind: 'buttons', required: true,
+                key: 'duration', label: 'Thời lượng (giây)', kind: 'buttons', required: true,
                 default: defaults.duration,
                 options: ['3', '5', '10', '15'].map((v) => ({ value: v, label: `${v}s` })),
               },
@@ -2717,16 +3108,15 @@ function buildHtmlGenerationPrompt(args: BuildPromptArgs): string {
     const pickedStyle = lastCardPickByPhase(history, 'style') ?? '';
     const contentTurns = collectContentTurns(history);
     const summaryRows: { label: string; value: string }[] = [];
-    if (pickedType) summaryRows.push({ label: '类型', value: pickedType });
+    if (pickedType) summaryRows.push({ label: 'Thể loại', value: pickedType });
     if (contentTurns.length > 0) {
-      summaryRows.push({ label: '内容', value: contentTurns.join(' · ').slice(0, 240) });
+      summaryRows.push({ label: 'Nội dung', value: contentTurns.join(' · ').slice(0, 240) });
     }
-    if (pickedStyle) summaryRows.push({ label: '风格', value: pickedStyle });
-    if (tmpl) summaryRows.push({ label: '模板', value: tmpl.name });
+    if (pickedStyle) summaryRows.push({ label: 'Phong cách', value: pickedStyle });
+    if (tmpl) summaryRows.push({ label: 'Mẫu', value: tmpl.name });
     const labelMap: Record<string, string> = {
-      aspect: '尺寸', duration: '时长', frame_count: '帧数', per_frame: '每帧时长',
+      aspect: 'Tỉ lệ', duration: 'Thời lượng', frame_count: 'Số cảnh', per_frame: 'Mỗi cảnh',
     };
-    // When pacing by per-frame, show per-frame + frames + derived total.
     const pf = Number(collected.per_frame ?? '') || 0;
     const keys = pf > 0 ? ['aspect', 'per_frame', 'frame_count'] : ['aspect', 'duration', 'frame_count'];
     for (const k of keys) {
@@ -2735,10 +3125,10 @@ function buildHtmlGenerationPrompt(args: BuildPromptArgs): string {
     }
     if (pf > 0) {
       const frames = Number(collected.frame_count ?? '4') || 4;
-      summaryRows.push({ label: '总时长', value: `${pf * frames}s` });
+      summaryRows.push({ label: 'Tổng thời lượng', value: `${pf * frames}s` });
     }
     if (attachments.length > 0) {
-      summaryRows.push({ label: '素材', value: attachments.map((a) => a.filename).join(', ') });
+      summaryRows.push({ label: 'Tư liệu', value: attachments.map((a) => a.filename).join(', ') });
     }
 
     const p: string[] = [];
@@ -2747,20 +3137,17 @@ function buildHtmlGenerationPrompt(args: BuildPromptArgs): string {
     p.push('```hv-confirm');
     p.push(JSON.stringify({
       meta: { phase: 'confirm' },
-      title: '按这些信息生成？',
+      title: 'Tạo video với các thông tin sau?',
       summary: summaryRows,
       actions: ['generate', 'edit'],
     }, null, 2));
     p.push('```');
     p.push('');
-    // Soft gate: if the subject is too thin to make a meaningful video, nudge
-    // the user to add a concrete topic/brand/number — but never block, the card
-    // still ships with both actions so they can proceed as-is.
     const contentBlob = contentTurns.join(' ').trim();
     const topicThin =
       attachments.length === 0 &&
       (contentBlob.replace(/\s/g, '').length < 8 ||
-        /^(随机|随便|anything|random|whatever|都行|你定|skip|不知道)$/i.test(contentBlob));
+        /^(tùy bạn|ngẫu nhiên|sao cũng được|random|whatever|skip)$/i.test(contentBlob));
     if (topicThin) {
       p.push(`NOTE: the collected content ("${contentBlob || '(empty)'}") is very thin / vague. BEFORE the hv-confirm block, add ONE short friendly sentence in the user's language gently flagging that the topic is sparse and inviting them to add a concrete subject / brand / key number for a stronger video — but STILL emit the hv-confirm block exactly as above so they can generate anyway if they want.`);
       p.push('');
@@ -3163,7 +3550,7 @@ async function runSplitMultiFrameGenerate(
   // Opt-in (format card): render data frames natively with Remotion. When on,
   // the planner must give every data node structured items, and after each
   // data frame's HTML is written we enhance it in place (best-effort).
-  const enhanceData = (collected.remotion_enhance ?? '').startsWith('开');
+  const enhanceData = (collected.remotion_enhance ?? '').startsWith('开') || (collected.remotion_enhance ?? '').startsWith('Bật');
   // Prefer per-frame pacing (total = per_frame × frames) — set by the format
   // card so a short total ÷ many frames can't produce a rushed clip. Fall back
   // to total ÷ frames for older projects that only stored `duration`.
@@ -3190,7 +3577,7 @@ async function runSplitMultiFrameGenerate(
     }
   }
 
-  const styleLabel = pickedStyle && /^从设计模板选|template/i.test(pickedStyle)
+  const styleLabel = pickedStyle && /^Từ mẫu thiết kế có sẵn|从设计模板选|template/i.test(pickedStyle)
     ? (tmpl ? `(use the selected template "${tmpl.name}" — ${tmpl.description})` : '(let the model choose)')
     : pickedStyle;
 
@@ -3204,29 +3591,22 @@ async function runSplitMultiFrameGenerate(
       throw new Error('restyle requested but the project has no existing storyboard to reuse');
     }
     graph = existing as import('@html-video/content-graph').ContentGraph;
-    onProgress(`✓ 沿用现有文案：${graph.nodes.length} 帧`);
+    onProgress(`✓ Giữ nguyên kịch bản hiện tại: ${graph.nodes.length} phân cảnh`);
     onSse({ type: 'plan_ready', frame_count: graph.nodes.length, intent: graph.intent });
   } else {
-  onProgress(`📋 规划 ${frameCountReq} 帧的故事板…`);
+  onProgress(`📋 Đang lập kịch bản ${frameCountReq} phân cảnh…`);
   const graphPromptParts: string[] = [];
   graphPromptParts.push(`Plan a ${frameCountReq}-frame HTML video storyboard. Output ONLY a content-graph JSON in a fenced \`\`\`json#content-graph block — no HTML, no prose outside.`);
   graphPromptParts.push('');
   graphPromptParts.push(`Inputs (use literally — do NOT invent brand names or facts beyond these):`);
-  graphPromptParts.push(`- 类型 / type: ${pickedType || '(unspecified)'} (this is the FORMAT, NOT the subject — never make the video be "about" the type itself)`);
-  // Lock the storyboard to the user's opening subject (unless a SOURCE MATERIAL
-  // block below supersedes it). This is the path the user actually hits, and
-  // where "随机" turned into a randomness explainer instead of the Open Design
-  // promo they asked for.
+  graphPromptParts.push(`- Thể loại / type: ${pickedType || '(unspecified)'} (this is the FORMAT, NOT the subject — never make the video be "about" the type itself)`);
   if (openingTopic && !attachments.some((a) => !!a.inlineText)) {
-    graphPromptParts.push(`- 主题 / subject (LOCKED): the user opened with "${openingTopic}". The synopsis and EVERY node MUST be about this subject. If the content line below is a vague word like "随机 / 随便 / anything / 你定", it means "you choose the concrete angle and points — but keep the subject = "${openingTopic}"". NEVER make the video about randomness or the literal word.`);
+    graphPromptParts.push(`- Chủ đề / subject (LOCKED): the user opened with "${openingTopic}". The synopsis and EVERY node MUST be about this subject.`);
   }
   if (contentTurns.length > 0) {
-    graphPromptParts.push(`- 内容 / content:`);
+    graphPromptParts.push(`- Nội dung / content:`);
     for (const t of contentTurns) graphPromptParts.push(`  · ${t.replace(/\n/g, ' ').slice(0, 280)}`);
   }
-  // Inline the fetched article / repo / uploaded text — THIS is the subject of
-  // the video. Without it the planner only sees the type word and invents a
-  // video "about 概念解说" instead of about the user's actual source.
   const { specs: designSpecs, content: contentAtts } = partitionAttachments(attachments);
   if (designSpecs.length > 0) graphPromptParts.push('', ...renderDesignSpecBlock(designSpecs));
   const sourceTexts = contentAtts.filter((a) => !!a.inlineText);
@@ -3238,11 +3618,11 @@ async function runSplitMultiFrameGenerate(
       graphPromptParts.push((a.inlineText ?? '').slice(0, 6000));
     }
   }
-  if (styleLabel) graphPromptParts.push(`- 风格 / style: ${styleLabel}`);
-  graphPromptParts.push(`- 总时长: ${totalDurationSec}s split across ${frameCountReq} frames (~${perFrameDurationSec}s each)`);
+  if (styleLabel) graphPromptParts.push(`- Phong cách / style: ${styleLabel}`);
+  graphPromptParts.push(`- Tổng thời lượng: ${totalDurationSec}s split across ${frameCountReq} frames (~${perFrameDurationSec}s each)`);
   graphPromptParts.push('');
   if (sourceTexts.length > 0) {
-    graphPromptParts.push(`GROUNDING (REQUIRED): every node's text must come from the SOURCE MATERIAL above — quote its real product names, facts, numbers. The synopsis must name the source's actual subject. BANNED: generic filler about the content TYPE (e.g. "什么是概念解说", "信息密度×传播效率") that would fit any video. If a line could fit any topic, it's wrong.`);
+    graphPromptParts.push(`GROUNDING (REQUIRED): every node's text must come from the SOURCE MATERIAL above — quote its real product names, facts, numbers. The synopsis must name the source's actual subject. BANNED: generic filler about the content TYPE that would fit any video. If a line could fit any topic, it's wrong.`);
     graphPromptParts.push('');
   }
   graphPromptParts.push(`Schema (keep all keys; one node per frame; nodes[].id should be a short readable slug like "intro" / "stat_users" / "outro"):`);
@@ -3259,10 +3639,6 @@ async function runSplitMultiFrameGenerate(
         durationSec: perFrameDurationSec,
         text: '<headline / subtitle for this frame>',
       };
-      // Every data node carries structured items so it can be rendered natively
-      // with Remotion (numbers roll, bars grow) — whether the user opted in now
-      // or enhances the frame later from the strip. A data frame without numbers
-      // is just a text frame.
       if (kind === 'data') {
         node.data = {
           title: '<short chart title>',
@@ -3285,18 +3661,30 @@ async function runSplitMultiFrameGenerate(
   graphPromptParts.push('');
   graphPromptParts.push(`Replace the placeholder text in each node with concrete content from the inputs. Adjust intent to match (single-frame|explainer|data-viz|promo|comparison|other). Keep node ids unique. Do NOT return an empty reply. Do NOT emit any HTML this turn.`);
   graphPromptParts.push(`DATA FRAMES: every \`kind:"data"\` node MUST carry a \`data\` object \`{ title?, unit?, items: [{ label, value }] }\` with at least 2 items and numeric \`value\`s drawn from the inputs/source — real figures, not placeholders (they can be animated with rolling counters / growing bars). The node's \`text\` still holds the headline. If a frame genuinely has no quantitative data, make it a \`text\` node instead of \`data\`.`);
-  graphPromptParts.push(`DATA FRAME QUALITY: (1) Items in ONE data frame must be COMPARABLE — the same unit and a similar order of magnitude. Do NOT mix wildly different scales in one chart (e.g. 61,000 GitHub stars next to 142 plugins) — one giant bar makes the rest invisible. If figures have different units or scales, split them across separate data frames, or pick the 2-4 that genuinely compare. (2) \`unit\` is OPTIONAL and only for a real shared unit (e.g. "%", "K", "★", "ms"). If the numbers are plain counts with no meaningful unit, OMIT \`unit\` entirely — never use filler like "count" / "个" / "次".`);
-  graphPromptParts.push(`STRICT JSON: the block must be valid JSON. Inside string values do NOT use straight double-quotes ("…") — if you need to quote a term or title, use 「」 or 《》 or single quotes. No trailing commas. No comments.`);
+  graphPromptParts.push(`STRICT JSON: the block must be valid JSON. Inside string values do NOT use straight double-quotes ("…") — if you need to quote a term or title, use «» or “ ” or single quotes. No trailing commas. No comments.`);
 
   const graphPrompt = graphPromptParts.join('\n');
-  const graphText = await callAgentSimple(agentDef, graphPrompt, projectDir, agentModel);
-  const graphMatch = /```json#content-graph\s*\n([\s\S]*?)```/i.exec(graphText)
-    ?? /```json\s*\n([\s\S]*?)```/i.exec(graphText);
+  let graphText = await callAgentSimple(agentDef, graphPrompt, projectDir, agentModel);
+  let graphMatch = /```json#content-graph\s*\n([\s\S]*?)```/i.exec(graphText)
+    ?? /```json\s*\n([\s\S]*?)```/i.exec(graphText)
+    ?? /\{[\s\S]*"nodes"\s*:[\s\S]*\}/i.exec(graphText);
+
   if (!graphMatch || !graphMatch[1]) {
+    onProgress('  ↻ Kịch bản phản hồi rỗng, đang thử lại…');
+    await new Promise((r) => setTimeout(r, 1500));
+    const retryGraphPrompt = `Output ONE JSON content-graph block for a ${frameCountReq}-frame video in \`\`\`json.\nTopic: ${openingTopic || 'Video'}\n\nExample format:\n\`\`\`json\n{\n  "schemaVersion": 1,\n  "intent": "explainer",\n  "synopsis": "Overview",\n  "nodes": [\n    { "id": "frame_1", "kind": "text", "durationSec": ${perFrameDurationSec}, "text": "Intro text" },\n    { "id": "frame_2", "kind": "text", "durationSec": ${perFrameDurationSec}, "text": "Details text" }\n  ],\n  "edges": [{ "from": "frame_1", "to": "frame_2", "kind": "sequence" }]\n}\n\`\`\`\nFill in real text based on the topic. Begin with \`\`\`json.`;
+    graphText = await callAgentSimple(agentDef, retryGraphPrompt, projectDir, agentModel);
+    graphMatch = /```json#content-graph\s*\n([\s\S]*?)```/i.exec(graphText)
+      ?? /```json\s*\n([\s\S]*?)```/i.exec(graphText)
+      ?? /\{[\s\S]*"nodes"\s*:[\s\S]*\}/i.exec(graphText);
+  }
+
+  const rawJson = graphMatch?.[1] || graphMatch?.[0];
+  if (!rawJson) {
     throw new Error(`agent did not return a content-graph (got ${graphText.length} bytes, head: ${graphText.slice(0, 80)})`);
   }
   try {
-    graph = parseGraphJsonTolerant(graphMatch[1].trim()) as import('@html-video/content-graph').ContentGraph;
+    graph = parseGraphJsonTolerant(rawJson.trim()) as import('@html-video/content-graph').ContentGraph;
   } catch (e) {
     throw new Error(`graph JSON failed to parse: ${e instanceof Error ? e.message : e}`);
   }
@@ -3304,7 +3692,7 @@ async function runSplitMultiFrameGenerate(
     throw new Error('graph has no nodes');
   }
   await ctx.orchestrator.writeContentGraph(projectId, graph);
-  onProgress(`✓ 故事板规划完成：${graph.nodes.length} 帧 (${graph.intent})`);
+  onProgress(`✓ Đã lập xong kịch bản: ${graph.nodes.length} phân cảnh (${graph.intent})`);
   onSse({ type: 'plan_ready', frame_count: graph.nodes.length, intent: graph.intent });
   }
 
@@ -3312,7 +3700,7 @@ async function runSplitMultiFrameGenerate(
   for (let i = 0; i < graph.nodes.length; i++) {
     const node = graph.nodes[i]!;
     const nodeId = node.id;
-    onProgress(`🎬 生成第 ${i + 1}/${graph.nodes.length} 帧 (${nodeId})…`);
+    onProgress(`🎬 Đang tạo phân cảnh ${i + 1}/${graph.nodes.length} (${nodeId})…`);
     onSse({ type: 'frame_started', node_id: nodeId, order: i, total: graph.nodes.length });
 
     const frameContext = describeNode(node);
@@ -3321,11 +3709,10 @@ async function runSplitMultiFrameGenerate(
     fp.push('');
     fp.push(`Frame ${i + 1} of ${graph.nodes.length}: ${frameContext}`);
     if (restyleOnly) {
-      // Keep the exact words; only the visual style changes.
       fp.push(`RESTYLE: keep this frame's TEXT EXACTLY as given above — same headline, subtitle, numbers, wording. Do NOT rewrite, translate, or reword anything. Change ONLY the visual style (layout, colour, typography, motion) to: ${styleLabel || pickedStyle || '(the new style)'}.`);
     }
     if (openingTopic && !attachments.some((a) => !!a.inlineText)) {
-      fp.push(`Subject (locked): "${openingTopic}". This frame is about this subject; "随机/随便" anywhere in the inputs means you pick details, not a new topic.`);
+      fp.push(`Subject (locked): "${openingTopic}". This frame is about this subject.`);
     }
     fp.push(`Duration: ${node.durationSec ?? perFrameDurationSec}s`);
     fp.push(`Type: ${pickedType}`);
@@ -3337,9 +3724,6 @@ async function runSplitMultiFrameGenerate(
       for (const t of contentTurns) fp.push(`  · ${t.replace(/\n/g, ' ').slice(0, 280)}`);
       fp.push('');
     }
-    // Fetched article/repo text — keep the per-frame HTML grounded in the real
-    // source, not just the one-line graph node. (Graph step gets the full text;
-    // give each frame a trimmed slice so it can pull accurate specifics.)
     const { specs: frameSpecs, content: frameContentAtts } = partitionAttachments(attachments);
     if (frameSpecs.length > 0) fp.push(...renderDesignSpecBlock(frameSpecs));
     const frameSourceTexts = frameContentAtts.filter((a) => !!a.inlineText);
@@ -3351,8 +3735,7 @@ async function runSplitMultiFrameGenerate(
     fp.push(`Output: begin with \`\`\`html and end with \`\`\`. Inline CSS + JS, full-bleed ${resolution}, opens with an animation timeline. Tag visible text with data-hv-text. CDN imports (Tailwind, GSAP) fine. No prose outside the block.`);
     fp.push('');
     if (templateHtml) {
-      // A template is selected → its HTML is the REQUIRED look for every frame.
-      fp.push(`Template HTML — this is the REQUIRED visual style for THIS frame. Reuse its exact palette, background, typography, layout structure and animation approach; only swap in this frame's text/data. Do NOT invent a different theme (no generic dark background unless the template itself is dark):`);
+      fp.push(`Template HTML — this is the REQUIRED visual style for THIS frame. Reuse its exact palette, background, typography, layout structure and animation approach; only swap in this frame's text/data. Do NOT invent a different theme:`);
       fp.push('```html');
       fp.push(templateHtml.slice(0, 4000));
       fp.push('```');
@@ -3362,26 +3745,26 @@ async function runSplitMultiFrameGenerate(
       fp.push(`Skeleton to extend (replace placeholder, expand styling per type / style):`);
       fp.push('```html');
       fp.push(`<!doctype html>
-<html><head><meta charset="utf-8"><style>
-html,body{margin:0;height:100%;background:#000;color:#fff;overflow:hidden;font-family:system-ui,sans-serif}
+<html lang="vi"><head><meta charset="utf-8"><style>
+html,body{margin:0;height:100%;background:#000;color:#fff;overflow:hidden;font-family:system-ui,-apple-system,sans-serif}
 .stage{width:100vw;height:100vh;display:grid;place-items:center;text-align:center;padding:6vw}
 h1{font-size:8vw;letter-spacing:-.03em;animation:in 1s ease forwards;opacity:0;transform:translateY(24px)}
 @keyframes in{to{opacity:1;transform:none}}
 </style></head><body>
-<div class="stage"><h1 data-hv-text="headline">PLACEHOLDER</h1></div>
+<div class="stage"><h1 data-hv-text="headline">TIÊU ĐỀ</h1></div>
 </body></html>`);
       fp.push('```');
       if (priorHtml && priorHtml.length > 0) {
+        const summary = summariseHtmlForIterate(priorHtml);
         fp.push('');
-        fp.push(`Visual style reference (mine for palette / typography / motion vocabulary, do not copy literally):`);
-        fp.push('```html');
-        fp.push(priorHtml.slice(0, 2400));
-        fp.push('```');
+        fp.push(`Visual style reference from previous frame:`);
+        if (summary.bgColors.length) fp.push(`Palette: ${summary.bgColors.join(' / ')}`);
+        if (summary.fontFamilies.length) fp.push(`Fonts: ${summary.fontFamilies.join(', ')}`);
       }
     }
     if (i === 0 && attachments.length > 0) {
       fp.push('');
-      fp.push(`User attachments (binary = assets; inlined text = source material to base content on):`);
+      fp.push(`User attachments:`);
       for (const a of attachments) fp.push(...renderAttachment(a));
     }
     fp.push('');
@@ -3390,45 +3773,60 @@ h1{font-size:8vw;letter-spacing:-.03em;animation:in 1s ease forwards;opacity:0;t
     const framePrompt = fp.join('\n');
     let frameText = await callAgentSimple(agentDef, framePrompt, projectDir, agentModel);
     let extracted = /```html\s*\n([\s\S]*?)```/i.exec(frameText)?.[1]?.trim()
-      ?? /<!doctype html[\s\S]*?<\/html>/i.exec(frameText)?.[0];
+      ?? /<!doctype html[\s\S]*?<\/html>/i.exec(frameText)?.[0]
+      ?? /<html[\s\S]*?<\/html>/i.exec(frameText)?.[0];
 
-    // One retry on empty: shorter prompt, just the skeleton call.
     if (!extracted) {
-      onProgress(`  ↻ 第 ${i + 1} 帧首试为空，重试…`);
+      onProgress(`  ↻ Phân cảnh ${i + 1} phản hồi rỗng, đang thử lại…`);
+      await new Promise((r) => setTimeout(r, 1000));
       const retryPrompt = `Output ONE complete HTML video frame in a fenced \`\`\`html block. Frame purpose: ${frameContext}. Style: ${styleLabel || 'tasteful default'}. Resolution: ${resolution}. ${contentTurns.length ? `Content: ${contentTurns.join(' / ').slice(0, 200)}` : ''} \n\nBegin your reply with \`\`\`html. Inline CSS, opens with animation, tag text with data-hv-text. No prose.`;
       frameText = await callAgentSimple(agentDef, retryPrompt, projectDir, agentModel);
       extracted = /```html\s*\n([\s\S]*?)```/i.exec(frameText)?.[1]?.trim()
-        ?? /<!doctype html[\s\S]*?<\/html>/i.exec(frameText)?.[0];
+        ?? /<!doctype html[\s\S]*?<\/html>/i.exec(frameText)?.[0]
+        ?? /<html[\s\S]*?<\/html>/i.exec(frameText)?.[0];
     }
     if (!extracted) {
-      throw new Error(`frame "${nodeId}" generation returned empty (${frameText.length}B)`);
+      const textVal = (node.kind === 'text' ? (node as { text?: string }).text : undefined) ?? (node as { label?: string }).label ?? node.id;
+      const headline = textVal.slice(0, 100) || `Cảnh ${i + 1}`;
+      const subtitle = textVal.length > 100 ? textVal.slice(100, 300) : '';
+      extracted = `<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/gsap/3.12.5/gsap.min.js"></script>
+  <style>
+    body { margin: 0; background: #0b0f19; color: #fff; font-family: system-ui, -apple-system, sans-serif; overflow: hidden; width: 100vw; height: 100vh; display: flex; align-items: center; justify-content: center; }
+  </style>
+</head>
+<body class="bg-gradient-to-br from-slate-900 via-indigo-950 to-slate-900 p-8 text-center">
+  <div class="max-w-2xl">
+    <div class="inline-block px-4 py-1.5 mb-6 text-sm font-semibold tracking-wider text-indigo-400 uppercase bg-indigo-900/50 rounded-full border border-indigo-700/50">Phân cảnh ${i + 1}</div>
+    <h1 data-hv-text="headline" class="text-4xl font-extrabold tracking-tight text-white mb-6 leading-tight">${headline}</h1>
+    ${subtitle ? `<p data-hv-text="subtitle" class="text-lg text-slate-300 leading-relaxed">${subtitle}</p>` : ''}
+  </div>
+  <script>
+    gsap.from("body > div > *", { y: 30, opacity: 0, duration: 1, stagger: 0.2, ease: "power3.out" });
+  </script>
+</body>
+</html>`;
     }
     await ctx.orchestrator.writeFrameHtml(projectId, nodeId, extracted);
-    // Native Remotion enhancement (opt-in via format card). The frame now has a
-    // FrameRecord, so enhanceFrameNative can set engine/nativeTemplateId/data in
-    // place. Best-effort: if the data node lacks usable {label,value} items it
-    // throws — we keep the hyperframes HTML and warn rather than fail the run.
-    // 'frame-data-rollup' is the only native template today (TODO: picker).
     if (enhanceData && node.kind === 'data') {
       try {
-        // Two steps, same as the manual enhance endpoint: (1) set the frame's
-        // engine/data, (2) actually RENDER the preview MP4. Without step 2 the
-        // frame is flagged remotion but has no previewMp4Path, so the studio
-        // tries to play a <video> that 404s → black thumbnail + preview.
         await ctx.orchestrator.enhanceFrameNative(projectId, nodeId, 'frame-data-rollup');
-        onProgress(`  ⚡ 第 ${i + 1} 帧渲染 Remotion 动效 (数字滚动 / 柱子生长)…`);
+        onProgress(`  ⚡ Đang render hiệu ứng Remotion cho cảnh ${i + 1}…`);
         await ctx.orchestrator.renderFrameNativePreview({ projectId, graphNodeId: nodeId });
         onSse({ type: 'frame_enhanced', node_id: nodeId, order: i });
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
         process.stderr.write(`[studio:split-generate] proj=${projectId} frame=${nodeId} enhance skipped: ${msg}\n`);
-        onProgress(`  ⚠️ 第 ${i + 1} 帧无法用 Remotion 增强（回落静态 HTML）：${msg}`);
-        // Revert the engine flag so the frame falls back to its hyperframes HTML
-        // (the <iframe> path) instead of showing a broken <video>.
+        onProgress(`  ⚠️ Phân cảnh ${i + 1} không thể dùng Remotion (dùng HTML tĩnh): ${msg}`);
         try { await ctx.orchestrator.unenhanceFrame(projectId, nodeId); } catch { /* ignore */ }
       }
     }
-    onProgress(`  ✓ 第 ${i + 1}/${graph.nodes.length} 帧完成 (${nodeId})`);
+    onProgress(`  ✓ Đã hoàn thành cảnh ${i + 1}/${graph.nodes.length} (${nodeId})`);
     onSse({ type: 'frame_done', node_id: nodeId, order: i, total: graph.nodes.length });
   }
 

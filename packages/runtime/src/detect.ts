@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { accessSync, constants } from 'node:fs';
+import { accessSync, constants, existsSync } from 'node:fs';
 import { promisify } from 'node:util';
 import { AGENT_DEFS } from './registry.js';
 import type { AgentDef, DetectedAgent } from './types.js';
@@ -18,8 +18,12 @@ async function which(bin: string): Promise<string | null> {
     // spuriously mark an installed agent (claude/codex) unavailable, which then
     // makes the studio fall back to the API-key-only anthropic-api agent.
     const { stdout } = await exec(WHICH_CMD, [bin], { timeout: 8000 });
-    const first = stdout.trim().split(/\r?\n/)[0]?.trim();
-    return first || null;
+    const lines = stdout.trim().split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    if (process.platform === 'win32') {
+      const executable = lines.find((l) => /\.(cmd|exe|bat|com)$/i.test(l));
+      return executable || lines[0] || null;
+    }
+    return lines[0] || null;
   } catch {
     return null;
   }
@@ -28,7 +32,14 @@ async function which(bin: string): Promise<string | null> {
 /** PATH → static binFallbacks → async resolveBinFallback (e.g. bundled npm pkg). */
 export async function resolveBin(def: AgentDef): Promise<string | null> {
   const onPath = await which(def.bin);
-  if (onPath) return onPath;
+  if (onPath) {
+    if (process.platform === 'win32' && !/\.(cmd|exe|bat|com)$/i.test(onPath)) {
+      if (existsSync(`${onPath}.cmd`)) return `${onPath}.cmd`;
+      if (existsSync(`${onPath}.bat`)) return `${onPath}.bat`;
+      if (existsSync(`${onPath}.exe`)) return `${onPath}.exe`;
+    }
+    return onPath;
+  }
   for (const candidate of def.binFallbacks ?? []) {
     try {
       accessSync(candidate, constants.X_OK);
@@ -53,7 +64,9 @@ export async function resolveBin(def: AgentDef): Promise<string | null> {
 
 async function probeVersion(bin: string, args: string[]): Promise<string | null> {
   try {
-    const { stdout } = await exec(bin, args, { timeout: 5000 });
+    const isWin = process.platform === 'win32';
+    const isBatch = isWin && /\.(cmd|bat)$/i.test(bin);
+    const { stdout } = await exec(bin, args, { timeout: 5000, ...(isBatch && { shell: true }) });
     return stdout.trim().split('\n')[0] ?? null;
   } catch {
     return null;

@@ -25,6 +25,7 @@ import {
   DEFAULT_FRAME_DURATION_SEC,
 } from '@html-video/content-graph';
 import { HtmlVideoError } from './errors.js';
+import { resolveFfmpegPath } from './ffmpeg.js';
 import type { AssetStore } from './asset-store.js';
 import type { EngineRegistry, ProjectStore, TemplateRegistry } from './registry.js';
 
@@ -784,13 +785,14 @@ async function concatFramesWithFfmpeg(
   } else {
     // concat DEMUXER + stream copy: needs the list file.
     const listPath = join(workDir, 'frames', 'concat.txt');
-    const list = frameMp4s.map((p) => `file '${p.replace(/'/g, "'\\''")}'`).join('\n');
+    const list = frameMp4s.map((p) => `file '${p.replace(/\\/g, '/').replace(/'/g, "'\\''")}'`).join('\n');
     await writeFile(listPath, list, 'utf8');
     ffmpegArgs = ['-y', '-f', 'concat', '-safe', '0', '-i', listPath, '-c', 'copy', outputPath];
   }
 
   await new Promise<void>((resolveFn, reject) => {
-    const proc = spawn('ffmpeg', ffmpegArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const ffmpegBin = resolveFfmpegPath();
+    const proc = spawn(ffmpegBin, ffmpegArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
     let stderr = '';
     proc.stderr.on('data', (chunk: Buffer) => {
       stderr += chunk.toString('utf8');
@@ -893,12 +895,13 @@ async function muxAudioWithFfmpeg(args: {
     '-c:v', 'copy',
     '-c:a', 'aac',
     '-b:a', '192k',
-    '-shortest',
+    ...(args.videoDurationSec ? ['-t', String(args.videoDurationSec)] : []),
     args.outputPath,
   ];
 
   await new Promise<void>((resolveFn, reject) => {
-    const proc = spawn('ffmpeg', ffArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const ffmpegBin = resolveFfmpegPath();
+    const proc = spawn(ffmpegBin, ffArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
     let stderr = '';
     proc.stderr.on('data', (chunk: Buffer) => { stderr += chunk.toString('utf8'); });
     proc.on('error', (err: NodeJS.ErrnoException) => {

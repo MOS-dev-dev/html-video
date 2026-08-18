@@ -1,4 +1,5 @@
 import { spawn as cpSpawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { StringDecoder } from 'node:string_decoder';
 import type { AgentDef, AgentEvent, AgentInvokeContext, SpawnHandle } from './types.js';
 
@@ -105,13 +106,19 @@ export function spawnAgent(opts: SpawnOptions): SpawnHandle {
       const { resolveBin } = await import('./detect.js');
       const resolved = await resolveBin(def);
       if (resolved) command = resolved;
+      if (!/\.(cmd|exe|bat|com)$/i.test(command)) {
+        if (existsSync(`${command}.cmd`)) command = `${command}.cmd`;
+        else if (existsSync(`${command}.bat`)) command = `${command}.bat`;
+        else if (existsSync(`${command}.exe`)) command = `${command}.exe`;
+      }
     }
+    const needsShell = isWin && (command.toLowerCase().endsWith('.cmd') || command.toLowerCase().endsWith('.bat'));
 
     const child = cpSpawn(command, args, {
       cwd: context.cwd,
       env,
       stdio: ['pipe', 'pipe', 'pipe'],
-      ...(isWin && { shell: true }),
+      ...(needsShell && { shell: true }),
       windowsHide: true,
     });
     childKill = () => {

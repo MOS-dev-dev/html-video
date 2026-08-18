@@ -17,6 +17,7 @@
  * Distilled from open-design/apps/daemon/src/acp.ts (the production version).
  */
 import { spawn as cpSpawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { resolve as resolvePath } from 'node:path';
 import type { AgentEvent } from './types.js';
 
@@ -43,10 +44,20 @@ type JsonRpcId = number;
 
 export async function runAcpAgent(opts: RunAcpOptions): Promise<{ exitCode: number }> {
   const cwd = resolvePath(opts.cwd || process.cwd());
-  const child = cpSpawn(opts.bin, opts.args, {
+  const isWin = process.platform === 'win32';
+  let bin = opts.bin;
+  if (isWin && !/\.(cmd|exe|bat|com)$/i.test(bin)) {
+    if (existsSync(`${bin}.cmd`)) bin = `${bin}.cmd`;
+    else if (existsSync(`${bin}.bat`)) bin = `${bin}.bat`;
+    else if (existsSync(`${bin}.exe`)) bin = `${bin}.exe`;
+  }
+  const needsShell = isWin && (bin.toLowerCase().endsWith('.cmd') || bin.toLowerCase().endsWith('.bat'));
+  const child = cpSpawn(bin, opts.args, {
     cwd,
     env: { ...process.env, ...(opts.env ?? {}) },
     stdio: ['pipe', 'pipe', 'pipe'],
+    ...(needsShell && { shell: true }),
+    windowsHide: true,
   });
 
   if (!child.stdin || !child.stdout) {

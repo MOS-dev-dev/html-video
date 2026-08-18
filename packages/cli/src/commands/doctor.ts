@@ -1,6 +1,11 @@
 import { execSync } from 'node:child_process';
 import type { CliContext } from '../context.js';
 import { ok } from '../output.js';
+import { resolveFfmpegPath } from '@html-video/core';
+
+import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 
 interface Check {
   name: string;
@@ -12,9 +17,12 @@ interface Check {
 
 function which(cmd: string): string | null {
   try {
-    return execSync(`which ${cmd}`, { stdio: ['ignore', 'pipe', 'ignore'] })
+    const isWin = process.platform === 'win32';
+    const checkCmd = isWin ? `where.exe ${cmd}` : `which ${cmd}`;
+    return execSync(checkCmd, { stdio: ['ignore', 'pipe', 'ignore'] })
       .toString()
-      .trim() || null;
+      .trim()
+      .split(/\r?\n/)[0] || null;
   } catch {
     return null;
   }
@@ -22,7 +30,7 @@ function which(cmd: string): string | null {
 
 function version(cmd: string, args = '--version'): string | null {
   try {
-    return execSync(`${cmd} ${args}`, { stdio: ['ignore', 'pipe', 'ignore'] })
+    return execSync(`"${cmd}" ${args}`, { stdio: ['ignore', 'pipe', 'ignore'] })
       .toString()
       .trim()
       .split('\n')[0]
@@ -45,34 +53,41 @@ export async function runDoctor(ctx: CliContext): Promise<void> {
   });
 
   // ffmpeg
-  if (which('ffmpeg')) {
-    checks.push({ name: 'ffmpeg', status: 'ok', value: version('ffmpeg', '-version')?.split(' ')[2] ?? '?' });
+  const ffmpegBin = resolveFfmpegPath();
+  const ffmpegVer = version(ffmpegBin, '-version');
+  if (ffmpegVer || (ffmpegBin && existsSync(ffmpegBin))) {
+    checks.push({ name: 'ffmpeg', status: 'ok', value: ffmpegVer?.split(' ')[2] ?? 'installed' });
   } else {
     checks.push({
       name: 'ffmpeg',
       status: 'missing',
-      install_hint: 'brew install ffmpeg  (macOS) / apt install ffmpeg (Linux)',
+      install_hint: 'winget install Gyan.FFmpeg (Windows) / brew install ffmpeg (macOS) / apt install ffmpeg (Linux)',
     });
   }
 
-  // chromium / chrome (for HF puppeteer)
-  const chromePaths = [
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    '/usr/bin/chromium',
-    '/usr/bin/google-chrome',
-  ];
-  const chromiumOk = chromePaths.some((p) => {
-    try {
-      execSync(`test -x "${p}"`);
-      return true;
-    } catch {
-      return false;
-    }
-  });
+  // chromium / chrome (for HF puppeteer / playwright)
+  const isWin = process.platform === 'win32';
+  const localAppData = process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local');
+  const chromePaths = isWin
+    ? [
+        join(localAppData, 'ms-playwright'),
+        join(localAppData, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+        'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+        'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+        'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+        'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+      ]
+    : [
+        join(homedir(), 'Library', 'Caches', 'ms-playwright'),
+        '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+        '/usr/bin/chromium',
+        '/usr/bin/google-chrome',
+      ];
+  const chromiumOk = chromePaths.some((p) => existsSync(p)) || Boolean(which('chrome') || which('chromium') || which('msedge'));
   checks.push({
     name: 'chromium',
     status: chromiumOk ? 'ok' : 'warning',
-    detail: chromiumOk ? 'Chrome found in standard location' : 'Chrome/Chromium not detected; HF render will need a browser',
+    detail: chromiumOk ? 'Chrome/Playwright chromium found in standard location' : 'Chrome/Chromium not detected; HF render will need a browser',
   });
 
   // Engines

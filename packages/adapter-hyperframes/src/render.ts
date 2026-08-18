@@ -25,7 +25,7 @@ import type {
   RenderInput,
   RenderOutput,
 } from '@html-video/core';
-import { HtmlVideoError } from '@html-video/core';
+import { HtmlVideoError, resolveFfmpegPath } from '@html-video/core';
 
 const ADAPTER_VERSION = '0.2.0-playwright';
 
@@ -102,8 +102,38 @@ export async function render(input: RenderInput, ctx: RenderContext): Promise<Re
       const attach = () => (document.head || document.documentElement).appendChild(style);
       if (document.head || document.documentElement) attach();
       else document.addEventListener('DOMContentLoaded', attach, { once: true });
+
+      // Freeze GSAP timelines as soon as gsap loads so animations do not play during font fetch
+      const interval = setInterval(() => {
+        const w = window as any;
+        if (w.gsap && w.gsap.globalTimeline) {
+          try { w.gsap.globalTimeline.pause(); } catch {}
+        }
+      }, 5);
+
       (window as unknown as { __hvUnfreeze?: () => void }).__hvUnfreeze = () => {
+        clearInterval(interval);
         document.getElementById('__hv_freeze')?.remove();
+        const w = window as any;
+        if (w.gsap && w.gsap.globalTimeline) {
+          try {
+            w.gsap.globalTimeline.time(0);
+            w.gsap.globalTimeline.play();
+          } catch {}
+        }
+        if (w.__timelines) {
+          Object.keys(w.__timelines).forEach((k) => {
+            const tl = w.__timelines[k];
+            if (tl && typeof tl.restart === 'function') {
+              try { tl.restart(); } catch {}
+            } else if (tl && typeof tl.play === 'function') {
+              try { tl.play(0); } catch {}
+            }
+          });
+        }
+        if (typeof w.__hvPlayAll === 'function') {
+          try { w.__hvPlayAll(); } catch {}
+        }
       };
     });
 
@@ -389,7 +419,8 @@ export async function render(input: RenderInput, ctx: RenderContext): Promise<Re
 
 function runFfmpeg(args: string[]): Promise<void> {
   return new Promise((resolve, reject) => {
-    const proc = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const ffmpegBin = resolveFfmpegPath();
+    const proc = spawn(ffmpegBin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
     let stderr = '';
     proc.stderr.on('data', (chunk: Buffer) => {
       stderr += chunk.toString('utf8');
@@ -397,7 +428,7 @@ function runFfmpeg(args: string[]): Promise<void> {
     proc.on('error', (err: NodeJS.ErrnoException) => {
       if (err.code === 'ENOENT') {
         reject(new HtmlVideoError('render-failed',
-          'ffmpeg not found on PATH. Install with `brew install ffmpeg` (macOS).'));
+          'ffmpeg not found on PATH. Install with `winget install Gyan.FFmpeg` (Windows) / `brew install ffmpeg` (macOS).'));
       } else reject(err);
     });
     proc.on('exit', (code) => {
