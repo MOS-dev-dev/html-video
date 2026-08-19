@@ -1,14 +1,11 @@
-// frame-data-rollup — the first NATIVE Remotion template (RFC-08 Phase 2).
-//
-// This is what the HTML bridge can't do: bars GROW from real data via spring()
-// and numbers ROLL from 0 to their target via interpolate(), every value driven
-// by the actual data array fed through inputProps — not a static chart screenshot.
-// That visible "the numbers are alive" difference is the whole point of letting a
-// user opt a data frame into Remotion enhancement.
-//
-// Offline-deterministic by construction: system font stack only, no external
-// fonts / assets / network (the same all-black-frame trap the bridge's
-// neutralizeBlockingResources() guards against — here we just never introduce it).
+// frame-data-rollup — Native Remotion data visualization template.
+// Enhanced for 9:16 vertical, 16:9 widescreen, and 1:1 square formats.
+// Features:
+// - Protected headroom: bars and value labels never collide with multiline titles.
+// - Smart unit placement: short units remain inline; long units become clean sub-labels/badges.
+// - Smooth spring animations and tabular mono counter rollups.
+// - Modern aesthetic with capsule bars, subtle glow, and clean typographic hierarchy.
+
 import React from 'react';
 import {
   AbsoluteFill,
@@ -26,7 +23,7 @@ export interface DataRollupItem {
 export interface DataRollupProps {
   data: {
     title?: string;
-    /** Optional unit suffix shown after each rolled number, e.g. "K", "%". */
+    /** Optional unit suffix shown with rolled numbers, e.g. "GB", "%", "names / year". */
     unit?: string;
     items: DataRollupItem[];
   };
@@ -39,17 +36,20 @@ export interface DataRollupProps {
 const SYSTEM_SANS =
   '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif';
 const SYSTEM_MONO =
-  'ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace';
+  'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace';
 
 const DEFAULTS: Required<Omit<DataRollupProps, 'data'>> = {
   accent: '#FF5A2C',
-  background: '#0E0E10',
-  foreground: '#F5F5F2',
+  background: '#0B0F17',
+  foreground: '#F8FAFC',
 };
 
-/** Format a rolled number: thousands separators, no decimals while counting. */
-function fmt(n: number): string {
-  return Math.round(n).toLocaleString('en-US');
+/** Format a rolled number cleanly. */
+function fmt(n: number, isInteger: boolean): string {
+  if (isInteger) {
+    return Math.round(n).toLocaleString('en-US');
+  }
+  return (Math.round(n * 10) / 10).toLocaleString('en-US', { minimumFractionDigits: 1 });
 }
 
 export const DataRollup: React.FC<DataRollupProps> = (props) => {
@@ -61,104 +61,218 @@ export const DataRollup: React.FC<DataRollupProps> = (props) => {
   const accent = props.accent ?? DEFAULTS.accent;
   const background = props.background ?? DEFAULTS.background;
   const foreground = props.foreground ?? DEFAULTS.foreground;
-  const unit = data.unit ?? '';
+  const rawUnit = (data.unit ?? '').trim();
 
-  // Bar-height scaling. Normally each bar is linear against the largest value.
-  // But when one value dwarfs the rest (e.g. 61,059 stars next to 142 systems),
-  // linear scaling crushes the small bars to a 2px sliver. So if the spread is
-  // extreme (max ≥ 50× the smallest positive value), switch to a log scale so
-  // every bar stays legible. The rolled NUMBERS always show the true value —
-  // only the bar HEIGHT is remapped.
+  // Determine if unit is short (inline) or long (sub-badge)
+  const isShortUnit = rawUnit.length > 0 && rawUnit.length <= 4 && !rawUnit.includes('/');
+  const isPortrait = height > width;
+
+  // Bar-height scaling
   const values = items.map((it) => (Number.isFinite(it.value) ? it.value : 0));
   const maxValue = Math.max(1, ...values);
   const positives = values.filter((v) => v > 0);
   const minPositive = positives.length > 0 ? Math.min(...positives) : maxValue;
   const useLog = minPositive > 0 && maxValue / minPositive >= 50;
-  // Map a raw value → 0..1 fraction of the tallest bar.
+
+  // Max fraction of chart area a bar can take:
+  // In portrait (9:16), cap at 52% of chart area to guarantee generous headroom under title.
+  // In landscape (16:9), cap at 60%.
+  const maxBarFraction = isPortrait ? 0.52 : 0.60;
+
   const heightFrac = (value: number): number => {
     if (value <= 0) return 0;
-    if (!useLog) return value / maxValue;
-    // Log scale: smallest positive bar reads ~25% tall, the tallest 100%.
+    if (!useLog) return (value / maxValue) * maxBarFraction;
     const logMin = Math.log(minPositive);
     const logMax = Math.log(maxValue);
     const t = (Math.log(value) - logMin) / (logMax - logMin || 1);
-    return 0.25 + t * 0.75;
+    return (0.22 + t * 0.78) * maxBarFraction;
   };
 
-  // Title fades + slides up over the first ~0.5s.
+  // Title entrance animation
   const titleProgress = spring({ frame, fps, config: { damping: 200 } });
   const titleY = interpolate(titleProgress, [0, 1], [24, 0]);
 
-  // Layout maths (all in px, scaled off the real canvas so 9:16 / 1:1 work too).
-  const padX = Math.round(width * 0.08);
-  const chartTop = Math.round(height * (data.title ? 0.26 : 0.16));
-  const chartBottom = Math.round(height * 0.82);
+  // Layout metrics
+  const padX = Math.round(width * (isPortrait ? 0.09 : 0.08));
+  const titleTop = Math.round(height * (isPortrait ? 0.09 : 0.10));
+  const titleFontSize = Math.round(
+    isPortrait
+      ? Math.min(width * 0.062, height * 0.042)
+      : Math.min(height * 0.065, width * 0.045)
+  );
+
+  // Position chart with safe margin below title
+  const chartTop = data.title
+    ? Math.round(height * (isPortrait ? 0.32 : 0.26))
+    : Math.round(height * (isPortrait ? 0.20 : 0.16));
+  const chartBottom = Math.round(height * (isPortrait ? 0.78 : 0.82));
   const chartHeight = chartBottom - chartTop;
-  const slotW = items.length > 0 ? (width - padX * 2) / items.length : 0;
-  const barW = Math.min(slotW * 0.52, Math.round(width * 0.12));
+
+  const totalSlots = Math.max(1, items.length);
+  const slotW = (width - padX * 2) / totalSlots;
+  const maxBarW = Math.round(width * (isPortrait ? 0.20 : 0.12));
+  const barW = Math.min(Math.round(slotW * 0.56), maxBarW);
+
+  // Dynamic font size for values so they never overflow their slot
+  const valFontSize = Math.round(
+    isPortrait
+      ? Math.min(height * 0.038, slotW * 0.20)
+      : Math.min(height * 0.045, slotW * 0.24)
+  );
+
+  const labelFontSize = Math.round(
+    isPortrait
+      ? Math.min(height * 0.024, slotW * 0.15)
+      : Math.min(height * 0.028, slotW * 0.16)
+  );
 
   return (
-    <AbsoluteFill style={{ backgroundColor: background, fontFamily: SYSTEM_SANS }}>
+    <AbsoluteFill
+      style={{
+        backgroundColor: background,
+        fontFamily: SYSTEM_SANS,
+        color: foreground,
+        overflow: 'hidden',
+      }}
+    >
+      {/* Background ambient gradient */}
+      <div
+        style={{
+          position: 'absolute',
+          top: 0,
+          left: 0,
+          right: 0,
+          height: '100%',
+          background: `radial-gradient(ellipse 80% 50% at 50% 20%, ${accent}14 0%, transparent 70%)`,
+          pointerEvents: 'none',
+        }}
+      />
+
+      {/* Title & Unit Header */}
       {data.title ? (
         <div
           style={{
             position: 'absolute',
-            top: Math.round(height * 0.1),
+            top: titleTop,
             left: padX,
             right: padX,
-            color: foreground,
-            fontSize: Math.round(height * 0.058),
-            fontWeight: 800,
-            letterSpacing: '-0.02em',
             opacity: titleProgress,
             transform: `translateY(${titleY}px)`,
           }}
         >
-          {data.title}
+          <div
+            style={{
+              fontSize: titleFontSize,
+              fontWeight: 800,
+              letterSpacing: '-0.025em',
+              lineHeight: 1.2,
+              color: foreground,
+              maxWidth: '92%',
+            }}
+          >
+            {data.title}
+          </div>
+
+          {/* Unit pill badge under title when unit is long */}
+          {!isShortUnit && rawUnit ? (
+            <div
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 6,
+                marginTop: Math.round(height * 0.012),
+                padding: `${Math.round(height * 0.005)}px ${Math.round(width * 0.02)}px`,
+                borderRadius: 999,
+                backgroundColor: `${accent}1F`,
+                border: `1px solid ${accent}4D`,
+                color: accent,
+                fontSize: Math.round(titleFontSize * 0.44),
+                fontWeight: 600,
+                letterSpacing: '0.02em',
+                textTransform: 'uppercase',
+              }}
+            >
+              <span>Đơn vị:</span>
+              <span style={{ color: foreground }}>{rawUnit}</span>
+            </div>
+          ) : null}
         </div>
       ) : null}
 
+      {/* Chart Bars & Metrics */}
       {items.map((it, i) => {
         const value = Number.isFinite(it.value) ? it.value : 0;
 
-        // Each bar starts growing on a staggered delay so they cascade in.
+        // Staggered cascade animation
         const delay = i * Math.round(fps * 0.12);
         const grow = spring({
           frame: frame - delay,
           fps,
-          config: { damping: 14, mass: 0.7, stiffness: 90 },
+          config: { damping: 15, mass: 0.8, stiffness: 85 },
         });
-        const barHeight = Math.max(2, heightFrac(value) * chartHeight * grow);
 
-        // The number rolls from 0 → value tracking the same growth curve, so the
-        // figure and the bar finish together.
+        const barHeight = Math.max(4, heightFrac(value) * chartHeight * grow);
         const rolled = value * grow;
-
         const cx = padX + slotW * i + slotW / 2;
-        const labelColor = foreground;
 
         return (
           <React.Fragment key={`${it.label}-${i}`}>
-            {/* rolled number, sits just above the bar top */}
+            {/* Number callout above bar */}
             <div
               style={{
                 position: 'absolute',
                 left: cx - slotW / 2,
                 width: slotW,
-                top: chartBottom - barHeight - Math.round(height * 0.07),
+                bottom: height - chartBottom + barHeight + Math.round(height * 0.018),
                 textAlign: 'center',
-                color: accent,
-                fontFamily: SYSTEM_MONO,
-                fontSize: Math.round(height * 0.04),
-                fontWeight: 700,
+                display: 'flex',
+                flexDirection: 'column',
+                alignItems: 'center',
+                justifyContent: 'flex-end',
                 opacity: grow,
+                pointerEvents: 'none',
               }}
             >
-              {fmt(rolled)}
-              {unit ? ` ${unit}` : ''}
+              {/* Value */}
+              <div
+                style={{
+                  fontFamily: SYSTEM_MONO,
+                  fontSize: valFontSize,
+                  fontWeight: 800,
+                  color: accent,
+                  letterSpacing: '-0.03em',
+                  lineHeight: 1.1,
+                  fontVariantNumeric: 'tabular-nums',
+                  textShadow: `0 2px 16px ${accent}66`,
+                }}
+              >
+                {fmt(rolled, Number.isInteger(it.value))}
+                {isShortUnit ? ` ${rawUnit}` : ''}
+              </div>
+
+              {/* Sub-label for long unit (e.g. names/year) */}
+              {!isShortUnit && rawUnit ? (
+                <div
+                  style={{
+                    fontFamily: SYSTEM_SANS,
+                    fontSize: Math.round(valFontSize * 0.42),
+                    fontWeight: 600,
+                    color: `${foreground}B3`,
+                    letterSpacing: '0.01em',
+                    marginTop: 4,
+                    lineHeight: 1.2,
+                    maxWidth: slotW * 0.9,
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  {rawUnit}
+                </div>
+              ) : null}
             </div>
 
-            {/* the bar */}
+            {/* The Capsule Bar */}
             <div
               style={{
                 position: 'absolute',
@@ -166,23 +280,30 @@ export const DataRollup: React.FC<DataRollupProps> = (props) => {
                 width: barW,
                 bottom: height - chartBottom,
                 height: barHeight,
-                backgroundColor: accent,
-                borderRadius: `${Math.round(barW * 0.12)}px ${Math.round(barW * 0.12)}px 0 0`,
+                background: `linear-gradient(180deg, ${accent} 0%, ${accent}E6 70%, ${accent}B3 100%)`,
+                borderRadius: `${Math.round(barW * 0.35)}px ${Math.round(barW * 0.35)}px ${Math.round(barW * 0.1)}px ${Math.round(barW * 0.1)}px`,
+                boxShadow: `0 4px 24px ${accent}40, inset 0 1px 0 rgba(255,255,255,0.35)`,
+                transformOrigin: 'bottom center',
               }}
             />
 
-            {/* label under the baseline */}
+            {/* Label below the baseline */}
             <div
               style={{
                 position: 'absolute',
                 left: cx - slotW / 2,
                 width: slotW,
-                top: chartBottom + Math.round(height * 0.025),
+                top: chartBottom + Math.round(height * 0.022),
                 textAlign: 'center',
-                color: labelColor,
-                fontSize: Math.round(height * 0.028),
-                fontWeight: 500,
-                opacity: interpolate(grow, [0, 0.4], [0, 0.85], { extrapolateRight: 'clamp' }),
+                color: foreground,
+                fontSize: labelFontSize,
+                fontWeight: 600,
+                letterSpacing: '-0.01em',
+                lineHeight: 1.25,
+                opacity: interpolate(grow, [0, 0.4], [0, 0.9], {
+                  extrapolateRight: 'clamp',
+                }),
+                padding: '0 6px',
               }}
             >
               {it.label}
@@ -191,7 +312,7 @@ export const DataRollup: React.FC<DataRollupProps> = (props) => {
         );
       })}
 
-      {/* baseline rule */}
+      {/* Modern Baseline Rule */}
       <div
         style={{
           position: 'absolute',
@@ -199,8 +320,7 @@ export const DataRollup: React.FC<DataRollupProps> = (props) => {
           right: padX,
           top: chartBottom,
           height: 2,
-          backgroundColor: foreground,
-          opacity: 0.18,
+          background: `linear-gradient(90deg, transparent 0%, ${foreground}33 15%, ${foreground}33 85%, transparent 100%)`,
         }}
       />
     </AbsoluteFill>

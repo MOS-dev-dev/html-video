@@ -1160,6 +1160,24 @@ function wireSoundtrackPanel() {
   }
   if (genMusicBtn) genMusicBtn.onclick = () => runGenerate('music');
   if (genNarrationBtn) genNarrationBtn.onclick = () => runGenerate('narration');
+  refreshSoundtrackVoices();
+}
+
+async function refreshSoundtrackVoices() {
+  const sel = document.getElementById('st-narration-voice');
+  if (!sel) return;
+  try {
+    const data = await fetch('/api/audio/voices').then((r) => r.json());
+    const active = data.activeProvider || 'viettelTts';
+    const prov = data.providers?.[active];
+    if (prov && Array.isArray(prov.voices) && prov.voices.length > 0) {
+      const prev = sel.value;
+      sel.innerHTML = prov.voices.map((v) => `<option value="${esc(v.id)}">${esc(v.label || v.name || v.id)}</option>`).join('');
+      if (prev && sel.querySelector(`option[value="${prev}"]`)) {
+        sel.value = prev;
+      }
+    }
+  } catch {}
 }
 
 function renderSoundtrackPreview(soundtrack) {
@@ -2972,88 +2990,376 @@ function renderSettingsPanel(tab) {
 }
 
 async function renderSettingsAudio(panel) {
-  panel.innerHTML = `
-    <h3>${esc(t('settings.audio.title'))}</h3>
-    <div class="panel-sub">${esc(t('settings.audio.subtitle'))}</div>
-    <div class="audio-config" id="audio-config">
-      <div class="audio-status" id="audio-status">${esc(t('settings.audio.loading'))}</div>
-      <label class="audio-field">
-        <span>${esc(t('settings.audio.api_key'))}</span>
-        <input type="password" id="mm-api-key" placeholder="${esc(t('settings.audio.api_key_placeholder'))}" autocomplete="off" />
-      </label>
-      <label class="audio-field">
-        <span>${esc(t('settings.audio.region'))}</span>
-        <div class="audio-region" id="mm-region">
-          <button type="button" class="st-preset" data-url="http://192.168.68.18:20128/v1">${esc(t('settings.audio.region_intl'))}</button>
-          <button type="button" class="st-preset" data-url="http://127.0.0.1:20128/v1">${esc(t('settings.audio.region_cn'))}</button>
-        </div>
-      </label>
-      <label class="audio-field">
-        <span>${esc(t('settings.audio.base_url'))}</span>
-        <input type="text" id="mm-base-url" placeholder="http://192.168.68.18:20128/v1" autocomplete="off" />
-      </label>
-      <div class="audio-actions">
-        <button class="audio-save primary-action" id="mm-save" style="background:var(--accent);border-color:var(--accent);color:var(--accent-fg)">${esc(t('settings.audio.save'))}</button>
-        <button class="audio-clear" id="mm-clear">${esc(t('settings.audio.clear'))}</button>
-        <span class="audio-save-state" id="mm-save-state"></span>
-      </div>
-      <p class="panel-sub" style="font-size:11.5px;margin-top:4px">${esc(t('settings.audio.hint'))}</p>
-    </div>
-  `;
-
-  const statusEl = panel.querySelector('#audio-status');
-  const keyInput = panel.querySelector('#mm-api-key');
-  const baseInput = panel.querySelector('#mm-base-url');
-  const saveState = panel.querySelector('#mm-save-state');
+  let activeTab = 'viettel';
 
   const refresh = async () => {
+    let cfg = { activeProvider: 'viettelTts', providers: {} };
     try {
-      const s = await fetch('/api/config/audio').then((r) => r.json()).catch(() => fetch('/api/config/minimax').then(r => r.json()));
-      if (s.configured) {
-        const src = s.source === 'env' ? t('settings.audio.source_env') : (s.source === 'default' ? '9router' : t('settings.audio.source_config'));
-        statusEl.innerHTML = `<span class="agent-status-dot ok"></span>${esc(t('settings.audio.configured', { key: s.maskedKey || '9router', source: src }))}`;
-        if (s.baseUrl) baseInput.value = s.baseUrl;
-      } else {
-        statusEl.innerHTML = `<span class="agent-status-dot missing"></span>${esc(t('settings.audio.not_configured'))}`;
-      }
-    } catch {
-      statusEl.textContent = t('settings.audio.not_configured');
-    }
+      cfg = await fetch('/api/config/audio').then((r) => r.json());
+    } catch {}
+
+    const provs = cfg.providers || {};
+    const activeProv = cfg.activeProvider || 'viettelTts';
+
+    panel.innerHTML = `
+      <h3>${esc(t('settings.audio.title') || 'Cấu hình Âm thanh & Giọng đọc')}</h3>
+      <div class="panel-sub">${esc(t('settings.audio.subtitle') || 'Quản lý API Key, Token và lựa chọn nhà cung cấp giọng đọc TTS')}</div>
+
+      <div class="settings-mode-tabs" id="audio-provider-tabs" style="display:flex;gap:6px;margin:14px 0 18px 0;flex-wrap:wrap">
+        <button type="button" data-prov="viettel" class="${activeTab === 'viettel' ? 'active' : ''}" style="padding:6px 14px;border-radius:6px;border:1px solid ${activeTab === 'viettel' ? 'var(--accent)' : 'var(--border)'};background:${activeTab === 'viettel' ? 'var(--accent)' : 'transparent'};color:${activeTab === 'viettel' ? 'var(--accent-fg)' : 'inherit'};cursor:pointer;font-weight:600">
+          🇻🇳 Viettel AI ${activeProv === 'viettelTts' ? '✓' : ''}
+        </button>
+        <button type="button" data-prov="edge" class="${activeTab === 'edge' ? 'active' : ''}" style="padding:6px 14px;border-radius:6px;border:1px solid ${activeTab === 'edge' ? 'var(--accent)' : 'var(--border)'};background:${activeTab === 'edge' ? 'var(--accent)' : 'transparent'};color:${activeTab === 'edge' ? 'var(--accent-fg)' : 'inherit'};cursor:pointer;font-weight:600">
+          ⚡ Edge-TTS ${activeProv === 'edgeTts' ? '✓' : ''}
+        </button>
+        <button type="button" data-prov="openai" class="${activeTab === 'openai' ? 'active' : ''}" style="padding:6px 14px;border-radius:6px;border:1px solid ${activeTab === 'openai' ? 'var(--accent)' : 'var(--border)'};background:${activeTab === 'openai' ? 'var(--accent)' : 'transparent'};color:${activeTab === 'openai' ? 'var(--accent-fg)' : 'inherit'};cursor:pointer;font-weight:600">
+          🤖 OpenAI TTS ${activeProv === 'openaiTts' ? '✓' : ''}
+        </button>
+        <button type="button" data-prov="elevenlabs" class="${activeTab === 'elevenlabs' ? 'active' : ''}" style="padding:6px 14px;border-radius:6px;border:1px solid ${activeTab === 'elevenlabs' ? 'var(--accent)' : 'var(--border)'};background:${activeTab === 'elevenlabs' ? 'var(--accent)' : 'transparent'};color:${activeTab === 'elevenlabs' ? 'var(--accent-fg)' : 'inherit'};cursor:pointer;font-weight:600">
+          🎙️ ElevenLabs ${activeProv === 'elevenlabsTts' ? '✓' : ''}
+        </button>
+      </div>
+
+      <div class="audio-config" id="audio-config">
+        ${renderAudioTabContent(activeTab, provs, activeProv)}
+      </div>
+    `;
+
+    // Tab buttons
+    panel.querySelectorAll('#audio-provider-tabs button').forEach((btn) => {
+      btn.onclick = () => {
+        activeTab = btn.dataset.prov;
+        refresh();
+      };
+    });
+
+    bindAudioTabEvents(panel, activeTab, refresh);
   };
+
   await refresh();
+}
 
-  panel.querySelectorAll('#mm-region .st-preset').forEach((btn) => {
-    btn.onclick = () => {
-      baseInput.value = btn.dataset.url;
-      panel.querySelectorAll('#mm-region .st-preset').forEach((b) => b.classList.toggle('active', b === btn));
-    };
-  });
+function renderAudioTabContent(tab, provs, activeProv) {
+  if (tab === 'viettel') {
+    const s = provs.viettelTts || {};
+    const isAct = activeProv === 'viettelTts';
+    return `
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
+        <div class="audio-status" id="audio-status">
+          ${s.configured ? `<span class="agent-status-dot ok"></span>Đã cấu hình Viettel AI (${s.maskedKey || 'Token'})` : `<span class="agent-status-dot missing"></span>Chưa cấu hình Token Viettel AI`}
+        </div>
+        ${!isAct && s.configured ? `<button type="button" class="primary-action" id="btn-activate-prov" style="font-size:12px;padding:4px 10px;background:var(--accent);color:var(--accent-fg);border-radius:4px;cursor:pointer">Đặt làm mặc định</button>` : (isAct ? `<span style="font-size:12px;color:var(--accent);font-weight:600">● Đang dùng</span>` : '')}
+      </div>
 
-  panel.querySelector('#mm-save').onclick = async () => {
-    const apiKey = keyInput.value.trim();
-    saveState.textContent = t('settings.audio.saving');
-    try {
-      const r = await fetch('/api/config/audio', {
+      <label class="audio-field">
+        <span>Token Viettel AI (*)</span>
+        <input type="password" id="vt-token" placeholder="Nhập Token lấy từ viettelai.vn/dashboard/token" autocomplete="off" />
+      </label>
+
+      <label class="audio-field">
+        <span>API URL</span>
+        <input type="text" id="vt-url" value="${esc(s.baseUrl || 'https://viettelai.vn/tts/speech_synthesis')}" autocomplete="off" />
+      </label>
+
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:10px">
+        <label class="audio-field" style="margin:0">
+          <span>Giọng đọc mặc định</span>
+          <select id="vt-voice" style="padding:7px;border-radius:4px;border:1px solid var(--border);background:var(--surface);color:inherit">
+            <option value="hn-quynhanh" ${s.voice === 'hn-quynhanh' ? 'selected' : ''}>Nữ Bắc · Quỳnh Anh (Chuẩn truyền cảm)</option>
+            <option value="hn-thanhtung" ${s.voice === 'hn-thanhtung' ? 'selected' : ''}>Nam Bắc · Thanh Tùng (Trầm ấm, Tự nhiên)</option>
+            <option value="hcm-diemmy" ${s.voice === 'hcm-diemmy' ? 'selected' : ''}>Nữ Nam · Diễm My (Truyền hình, Ngọt ngào)</option>
+            <option value="hcm-minhhoang" ${s.voice === 'hcm-minhhoang' ? 'selected' : ''}>Nam Nam · Minh Hoàng (Thanh niên, Năng động)</option>
+            <option value="hue-maingoc" ${s.voice === 'hue-maingoc' ? 'selected' : ''}>Nữ Trung · Mai Ngọc (Nhẹ nhàng, Huế)</option>
+            <option value="hn-phuongtrang" ${s.voice === 'hn-phuongtrang' ? 'selected' : ''}>Nữ Bắc · Phương Trang (Sắc sảo)</option>
+            <option value="hn-tienquan" ${s.voice === 'hn-tienquan' ? 'selected' : ''}>Nam Bắc · Tiến Quân (Mạnh mẽ)</option>
+            <option value="hcm-thaochi" ${s.voice === 'hcm-thaochi' ? 'selected' : ''}>Nữ Nam · Thảo Chi (Tươi trẻ)</option>
+          </select>
+        </label>
+
+        <label class="audio-field" style="margin:0">
+          <span>Tốc độ đọc (Speed)</span>
+          <select id="vt-speed" style="padding:7px;border-radius:4px;border:1px solid var(--border);background:var(--surface);color:inherit">
+            <option value="0.8" ${s.speed === 0.8 ? 'selected' : ''}>0.8 (Chậm nhất)</option>
+            <option value="0.9" ${s.speed === 0.9 ? 'selected' : ''}>0.9 (Hơi chậm)</option>
+            <option value="1.0" ${(!s.speed || s.speed === 1.0) ? 'selected' : ''}>1.0 (Bình thường)</option>
+            <option value="1.1" ${s.speed === 1.1 ? 'selected' : ''}>1.1 (Nhanh vừa)</option>
+            <option value="1.2" ${s.speed === 1.2 ? 'selected' : ''}>1.2 (Nhanh nhất)</option>
+          </select>
+        </label>
+      </div>
+
+      <label style="display:flex;align-items:center;gap:8px;font-size:13px;margin:8px 0 14px 0;cursor:pointer">
+        <input type="checkbox" id="vt-without-filter" ${s.withoutFilter ? 'checked' : ''} />
+        <span>Bỏ qua bộ lọc (without_filter = true, xử lý nhanh hơn nhưng giọng gốc thô hơn)</span>
+      </label>
+
+      <div class="audio-actions">
+        <button class="audio-save primary-action" id="vt-save" style="background:var(--accent);border-color:var(--accent);color:var(--accent-fg)">Lưu Cấu Hình Viettel AI</button>
+        <button class="audio-clear" id="vt-clear">Xóa cấu hình</button>
+        <span class="audio-save-state" id="vt-save-state"></span>
+      </div>
+      <p class="panel-sub" style="font-size:11.5px;margin-top:10px">
+        💡 Bạn có thể đăng ký tài khoản và lấy Token tại <a href="https://viettelai.vn/dashboard/token" target="_blank" style="color:var(--accent);text-decoration:underline">viettelai.vn/dashboard/token</a>.
+      </p>
+    `;
+  }
+
+  if (tab === 'edge') {
+    const s = provs.edgeTts || {};
+    const isAct = activeProv === 'edgeTts';
+    return `
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
+        <div class="audio-status">
+          ${s.configured ? `<span class="agent-status-dot ok"></span>Đã bật Edge-TTS (${s.source === 'default' ? '9router LAN' : s.maskedKey})` : `<span class="agent-status-dot missing"></span>Chưa cấu hình`}
+        </div>
+        ${!isAct ? `<button type="button" class="primary-action" id="btn-activate-prov" style="font-size:12px;padding:4px 10px;background:var(--accent);color:var(--accent-fg);border-radius:4px;cursor:pointer">Đặt làm mặc định</button>` : `<span style="font-size:12px;color:var(--accent);font-weight:600">● Đang dùng</span>`}
+      </div>
+      <label class="audio-field">
+        <span>API Key (Tùy chọn)</span>
+        <input type="password" id="edge-api-key" placeholder="9router-auth / không bắt buộc" autocomplete="off" />
+      </label>
+      <label class="audio-field">
+        <span>Base URL (9router / Edge-TTS Gateway)</span>
+        <input type="text" id="edge-base-url" value="${esc(s.baseUrl || 'http://192.168.68.18:20128/v1')}" autocomplete="off" />
+      </label>
+      <div class="audio-actions">
+        <button class="audio-save primary-action" id="edge-save" style="background:var(--accent);border-color:var(--accent);color:var(--accent-fg)">Lưu Edge-TTS</button>
+        <button class="audio-clear" id="edge-clear">Đặt lại mặc định</button>
+        <span class="audio-save-state" id="edge-save-state"></span>
+      </div>
+      <p class="panel-sub" style="font-size:11.5px;margin-top:10px">
+        ⚡ Edge-TTS chạy hoàn toàn miễn phí qua 9router với giọng Hoài My, Nam Minh, Jenny, Guy.
+      </p>
+    `;
+  }
+
+  if (tab === 'openai') {
+    const s = provs.openaiTts || {};
+    const isAct = activeProv === 'openaiTts';
+    return `
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
+        <div class="audio-status">
+          ${s.configured ? `<span class="agent-status-dot ok"></span>Đã cấu hình OpenAI TTS (${s.maskedKey || 'API Key'})` : `<span class="agent-status-dot missing"></span>Chưa cấu hình OpenAI API Key`}
+        </div>
+        ${!isAct && s.configured ? `<button type="button" class="primary-action" id="btn-activate-prov" style="font-size:12px;padding:4px 10px;background:var(--accent);color:var(--accent-fg);border-radius:4px;cursor:pointer">Đặt làm mặc định</button>` : (isAct ? `<span style="font-size:12px;color:var(--accent);font-weight:600">● Đang dùng</span>` : '')}
+      </div>
+      <label class="audio-field">
+        <span>OpenAI API Key (*)</span>
+        <input type="password" id="oa-api-key" placeholder="sk-..." autocomplete="off" />
+      </label>
+      <label class="audio-field">
+        <span>Base URL (Hỗ trợ OneAPI / NewAPI / Proxy)</span>
+        <input type="text" id="oa-base-url" value="${esc(s.baseUrl || 'https://api.openai.com/v1')}" autocomplete="off" />
+      </label>
+      <label class="audio-field">
+        <span>Model</span>
+        <input type="text" id="oa-model" value="${esc(s.model || 'tts-1')}" placeholder="tts-1 hoặc tts-1-hd" autocomplete="off" />
+      </label>
+      <div class="audio-actions">
+        <button class="audio-save primary-action" id="oa-save" style="background:var(--accent);border-color:var(--accent);color:var(--accent-fg)">Lưu OpenAI TTS</button>
+        <button class="audio-clear" id="oa-clear">Xóa cấu hình</button>
+        <span class="audio-save-state" id="oa-save-state"></span>
+      </div>
+    `;
+  }
+
+  if (tab === 'elevenlabs') {
+    const s = provs.elevenlabsTts || {};
+    const isAct = activeProv === 'elevenlabsTts';
+    return `
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
+        <div class="audio-status">
+          ${s.configured ? `<span class="agent-status-dot ok"></span>Đã cấu hình ElevenLabs (${s.maskedKey || 'API Key'})` : `<span class="agent-status-dot missing"></span>Chưa cấu hình ElevenLabs API Key`}
+        </div>
+        ${!isAct && s.configured ? `<button type="button" class="primary-action" id="btn-activate-prov" style="font-size:12px;padding:4px 10px;background:var(--accent);color:var(--accent-fg);border-radius:4px;cursor:pointer">Đặt làm mặc định</button>` : (isAct ? `<span style="font-size:12px;color:var(--accent);font-weight:600">● Đang dùng</span>` : '')}
+      </div>
+      <label class="audio-field">
+        <span>ElevenLabs API Key (*)</span>
+        <input type="password" id="el-api-key" placeholder="xi-api-key..." autocomplete="off" />
+      </label>
+      <label class="audio-field">
+        <span>Base URL</span>
+        <input type="text" id="el-base-url" value="${esc(s.baseUrl || 'https://api.elevenlabs.io/v1')}" autocomplete="off" />
+      </label>
+      <label class="audio-field">
+        <span>Model ID</span>
+        <input type="text" id="el-model" value="${esc(s.modelId || 'eleven_multilingual_v2')}" autocomplete="off" />
+      </label>
+      <div class="audio-actions">
+        <button class="audio-save primary-action" id="el-save" style="background:var(--accent);border-color:var(--accent);color:var(--accent-fg)">Lưu ElevenLabs</button>
+        <button class="audio-clear" id="el-clear">Xóa cấu hình</button>
+        <span class="audio-save-state" id="el-save-state"></span>
+      </div>
+    `;
+  }
+  return '';
+}
+
+function bindAudioTabEvents(panel, tab, refresh) {
+  // Activate provider button
+  const actBtn = panel.querySelector('#btn-activate-prov');
+  if (actBtn) {
+    actBtn.onclick = async () => {
+      const provMap = { viettel: 'viettelTts', edge: 'edgeTts', openai: 'openaiTts', elevenlabs: 'elevenlabsTts' };
+      await fetch('/api/config/audio/active', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ apiKey, baseUrl: baseInput.value.trim() }),
+        body: JSON.stringify({ provider: provMap[tab] }),
       });
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      keyInput.value = '';
-      saveState.textContent = t('settings.audio.saved');
       await refresh();
-    } catch (e) {
-      saveState.textContent = t('settings.audio.save_failed', { message: (e?.message ?? e) });
-    }
-  };
+      if (typeof refreshSoundtrackVoices === 'function') refreshSoundtrackVoices();
+    };
+  }
 
-  panel.querySelector('#mm-clear').onclick = async () => {
-    await fetch('/api/config/audio', { method: 'DELETE' });
-    keyInput.value = '';
-    baseInput.value = '';
-    saveState.textContent = '';
-    await refresh();
-  };
+  // Viettel events
+  if (tab === 'viettel') {
+    const saveBtn = panel.querySelector('#vt-save');
+    const clearBtn = panel.querySelector('#vt-clear');
+    const saveState = panel.querySelector('#vt-save-state');
+    if (saveBtn) {
+      saveBtn.onclick = async () => {
+        const token = panel.querySelector('#vt-token').value.trim();
+        const baseUrl = panel.querySelector('#vt-url').value.trim();
+        const voice = panel.querySelector('#vt-voice').value;
+        const speed = Number(panel.querySelector('#vt-speed').value);
+        const withoutFilter = panel.querySelector('#vt-without-filter').checked;
+        if (!token) {
+          if (saveState) saveState.textContent = 'Vui lòng nhập Token Viettel AI';
+          return;
+        }
+        if (saveState) saveState.textContent = 'Đang lưu…';
+        try {
+          const res = await fetch('/api/config/viettel', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ token, baseUrl, voice, speed, withoutFilter }),
+          });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          if (saveState) saveState.textContent = 'Đã lưu thành công!';
+          await refresh();
+          if (typeof refreshSoundtrackVoices === 'function') refreshSoundtrackVoices();
+        } catch (e) {
+          if (saveState) saveState.textContent = `Lỗi: ${e.message || e}`;
+        }
+      };
+    }
+    if (clearBtn) {
+      clearBtn.onclick = async () => {
+        await fetch('/api/config/viettel', { method: 'DELETE' });
+        await refresh();
+        if (typeof refreshSoundtrackVoices === 'function') refreshSoundtrackVoices();
+      };
+    }
+  }
+
+  // Edge-TTS events
+  if (tab === 'edge') {
+    const saveBtn = panel.querySelector('#edge-save');
+    const clearBtn = panel.querySelector('#edge-clear');
+    const saveState = panel.querySelector('#edge-save-state');
+    if (saveBtn) {
+      saveBtn.onclick = async () => {
+        const apiKey = panel.querySelector('#edge-api-key').value.trim();
+        const baseUrl = panel.querySelector('#edge-base-url').value.trim();
+        if (saveState) saveState.textContent = 'Đang lưu…';
+        try {
+          await fetch('/api/config/edge-tts', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ apiKey, baseUrl }),
+          });
+          if (saveState) saveState.textContent = 'Đã lưu thành công!';
+          await refresh();
+          if (typeof refreshSoundtrackVoices === 'function') refreshSoundtrackVoices();
+        } catch (e) {
+          if (saveState) saveState.textContent = `Lỗi: ${e.message || e}`;
+        }
+      };
+    }
+    if (clearBtn) {
+      clearBtn.onclick = async () => {
+        await fetch('/api/config/edge-tts', { method: 'DELETE' });
+        await refresh();
+        if (typeof refreshSoundtrackVoices === 'function') refreshSoundtrackVoices();
+      };
+    }
+  }
+
+  // OpenAI events
+  if (tab === 'openai') {
+    const saveBtn = panel.querySelector('#oa-save');
+    const clearBtn = panel.querySelector('#oa-clear');
+    const saveState = panel.querySelector('#oa-save-state');
+    if (saveBtn) {
+      saveBtn.onclick = async () => {
+        const apiKey = panel.querySelector('#oa-api-key').value.trim();
+        const baseUrl = panel.querySelector('#oa-base-url').value.trim();
+        const model = panel.querySelector('#oa-model').value.trim();
+        if (!apiKey) {
+          if (saveState) saveState.textContent = 'Vui lòng nhập OpenAI API Key';
+          return;
+        }
+        if (saveState) saveState.textContent = 'Đang lưu…';
+        try {
+          await fetch('/api/config/openai-tts', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ apiKey, baseUrl, model }),
+          });
+          if (saveState) saveState.textContent = 'Đã lưu thành công!';
+          await refresh();
+          if (typeof refreshSoundtrackVoices === 'function') refreshSoundtrackVoices();
+        } catch (e) {
+          if (saveState) saveState.textContent = `Lỗi: ${e.message || e}`;
+        }
+      };
+    }
+    if (clearBtn) {
+      clearBtn.onclick = async () => {
+        await fetch('/api/config/openai-tts', { method: 'DELETE' });
+        await refresh();
+        if (typeof refreshSoundtrackVoices === 'function') refreshSoundtrackVoices();
+      };
+    }
+  }
+
+  // ElevenLabs events
+  if (tab === 'elevenlabs') {
+    const saveBtn = panel.querySelector('#el-save');
+    const clearBtn = panel.querySelector('#el-clear');
+    const saveState = panel.querySelector('#el-save-state');
+    if (saveBtn) {
+      saveBtn.onclick = async () => {
+        const apiKey = panel.querySelector('#el-api-key').value.trim();
+        const baseUrl = panel.querySelector('#el-base-url').value.trim();
+        const modelId = panel.querySelector('#el-model').value.trim();
+        if (!apiKey) {
+          if (saveState) saveState.textContent = 'Vui lòng nhập ElevenLabs API Key';
+          return;
+        }
+        if (saveState) saveState.textContent = 'Đang lưu…';
+        try {
+          await fetch('/api/config/elevenlabs', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ apiKey, baseUrl, modelId }),
+          });
+          if (saveState) saveState.textContent = 'Đã lưu thành công!';
+          await refresh();
+          if (typeof refreshSoundtrackVoices === 'function') refreshSoundtrackVoices();
+        } catch (e) {
+          if (saveState) saveState.textContent = `Lỗi: ${e.message || e}`;
+        }
+      };
+    }
+    if (clearBtn) {
+      clearBtn.onclick = async () => {
+        await fetch('/api/config/elevenlabs', { method: 'DELETE' });
+        await refresh();
+        if (typeof refreshSoundtrackVoices === 'function') refreshSoundtrackVoices();
+      };
+    }
+  }
 }
 
 function renderSettingsAgent(panel) {

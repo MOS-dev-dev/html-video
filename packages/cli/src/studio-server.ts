@@ -11,7 +11,19 @@ import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import type { CliContext } from './context.js';
-import { AssetStore, generateTts, generateMusic, generateEdgeTts } from '@html-video/core';
+import {
+  AssetStore,
+  generateTts,
+  generateMusic,
+  generateEdgeTts,
+  generateViettelTts,
+  generateOpenAiTts,
+  generateElevenLabsTts,
+  VIETTEL_TTS_VOICES,
+  OPENAI_TTS_VOICES,
+  ELEVENLABS_DEFAULT_VOICES,
+  EDGE_TTS_VOICES,
+} from '@html-video/core';
 import { extractUrls, fetchSource } from './fetch-source.js';
 import { detectAll, findAgent, spawnAgent } from '@html-video/runtime';
 
@@ -117,6 +129,69 @@ function updateTaskProgress(
       }),
     }).catch(() => { /* webhook unreachable */ });
   }
+}
+
+/** Universal narration synthesizer that routes to the appropriate TTS provider */
+async function synthesizeNarrationUniversal(
+  ctx: CliContext,
+  text: string,
+  opts?: {
+    voiceId?: string;
+    preferredProvider?: string;
+    speed?: number;
+    withoutFilter?: boolean;
+  },
+) {
+  const active = (opts?.preferredProvider || ctx.mediaConfig.getActiveProvider()) as string;
+  const vId = (opts?.voiceId || '').trim();
+
+  // 1. Viettel AI TTS (explicit or default if active)
+  if (active === 'viettelTts' || vId.startsWith('hn-') || vId.startsWith('hcm-') || vId.startsWith('hue-')) {
+    const creds = ctx.mediaConfig.resolveViettelTts();
+    if (creds.token) {
+      return await generateViettelTts({
+        text,
+        voiceId: vId || creds.voice || 'hn-quynhanh',
+        speed: opts?.speed ?? creds.speed ?? 1.0,
+        withoutFilter: opts?.withoutFilter ?? creds.withoutFilter,
+        creds,
+      });
+    }
+  }
+
+  // 2. OpenAI TTS
+  if (active === 'openaiTts' || ['alloy', 'echo', 'fable', 'onyx', 'nova', 'shimmer'].includes(vId)) {
+    const creds = ctx.mediaConfig.resolveOpenAiTts();
+    if (creds.apiKey) {
+      return await generateOpenAiTts({
+        text,
+        voiceId: vId || 'nova',
+        speed: opts?.speed ?? 1.0,
+        creds,
+      });
+    }
+  }
+
+  // 3. ElevenLabs TTS
+  if (active === 'elevenlabsTts') {
+    const creds = ctx.mediaConfig.resolveElevenLabsTts();
+    if (creds.apiKey) {
+      return await generateElevenLabsTts({
+        text,
+        voiceId: vId,
+        creds,
+      });
+    }
+  }
+
+  // 4. Default / Fallback: Edge-TTS
+  const edgeCreds = ctx.mediaConfig.resolveEdgeTts();
+  return await generateEdgeTts({
+    text,
+    voiceId: vId || 'vi-VN-HoaiMyNeural',
+    speed: opts?.speed ?? 1.0,
+    creds: edgeCreds,
+  });
 }
 
 export async function startStudioServer(ctx: CliContext, port: number, host = '0.0.0.0'): Promise<StudioHandle> {
@@ -353,26 +428,43 @@ export async function startStudioServer(ctx: CliContext, port: number, host = '0
 
             const graph = await ctx.orchestrator.readContentGraph(projectId);
             if (graph && Array.isArray(graph.nodes) && graph.nodes.length > 0) {
-              const allFrames = graph.nodes.map((n, i) => ({
-                id: n.id,
-                idx: i,
-                text: ((n.kind === 'text' ? (n as { text?: string }).text : undefined) ?? n.label ?? n.id).replace(/\n/g, ' ').slice(0, 240),
-              }));
-              const frameLines = allFrames.map((f) => `${f.idx + 1}. ${f.text}`).join('\n');
+              const allFrames = graph.nodes.map((n, i) => {
+                const dur = n.durationSec || 5;
+                const minW = Math.max(6, Math.round(dur * 2.0));
+                const maxW = Math.round(dur * 3.4);
+                const targetW = Math.round(dur * 2.8);
+                return {
+                  id: n.id,
+                  idx: i,
+                  durationSec: dur,
+                  minWords: minW,
+                  maxWords: maxW,
+                  targetWords: targetW,
+                  text: ((n.kind === 'text' ? (n as { text?: string }).text : undefined) ?? n.label ?? n.id).replace(/\n/g, ' ').slice(0, 240),
+                };
+              });
+              const frameLines = allFrames.map((f) =>
+                `Phân cảnh ${f.idx + 1} (${f.durationSec}s — giới hạn: ${f.minWords}–${f.maxWords} từ tiếng Việt, mục tiêu ~${f.targetWords} từ): ${f.text}`
+              ).join('\n');
 
               const draftPrompt = [
-                `Write a spoken NARRATION script for this ${allFrames.length}-frame video in Vietnamese — ONE line per frame, IN FRAME ORDER.`,
+                `You are a master documentarian and storyteller. Write an in-depth, captivating, high-retention spoken NARRATION script in natural VIETNAMESE (tiếng Việt) for this ${allFrames.length}-frame video — EXACTLY ONE line per frame, IN FRAME ORDER.`,
                 ``,
-                `Frames (in order):`,
+                `Frames & Duration Limits (in order):`,
                 frameLines,
                 ``,
                 graph.synopsis ? `Synopsis: ${graph.synopsis}` : '',
                 ``,
-                `Rules:`,
-                `- Output EXACTLY ${allFrames.length} lines, one per frame, in Vietnamese, in the SAME order. Line 1 narrates frame 1, etc.`,
-                `- Each line is ONE short, lively, natural spoken sentence about THAT specific frame's content.`,
-                `- Flow smoothly as a continuous voiceover narration.`,
-                `- Vietnamese plain text only: one sentence per line, no numbering, bullets, blank lines, quotes, or markdown.`,
+                `DYNAMIC PACING & EXACT WORD BUDGET (CRITICAL):`,
+                `- Tốc độ đọc tiếng Việt chuẩn, nghe thoải mái nhất là ~2.8 đến 3.2 từ/giây. Lời thuyết minh của mỗi phân cảnh PHẢI VỪA VẶN HOÀN HẢO với thời lượng số giây của phân cảnh đó.`,
+                `- TUÂN THỦ NGHIÊM NGẶT giới hạn số từ được ghi ở từng phân cảnh bên trên:`,
+                `  · Phân cảnh 3s: Viết từ 6–10 từ tiếng Việt.`,
+                `  · Phân cảnh 5s: Viết từ 12–18 từ tiếng Việt (tối đa 20 từ).`,
+                `  · Phân cảnh 8s: Viết từ 18–26 từ tiếng Việt.`,
+                `  · Phân cảnh 10s: Viết từ 25–34 từ tiếng Việt.`,
+                `- CHẤT LƯỢNG TỰ SỰ: Dù số từ bị giới hạn chặt chẽ theo số giây, câu văn phải cực kỳ đắt giá, súc tích, đi thẳng vào bản chất vấn đề, giọng điệu tự nhiên, truyền cảm, không lan man thừa thãi.`,
+                `- CẤU TRÚC: Chuyển tiếp mượt mà từ cảnh mở đầu (nghịch lý/vấn đề), qua các cảnh phân tích, đến cảnh kết đúc kết thông điệp đắt giá.`,
+                `- FORMAT RULES: Output EXACTLY ${allFrames.length} lines (one line per frame, containing the sentence without line breaks inside). Plain text only: no numbering, bullets, blank lines, quotes, or markdown.`,
               ].join('\n');
 
               const draftRaw = (await callAgentSimple(agentDef, draftPrompt, projectDir, agentModel)).trim();
@@ -382,16 +474,15 @@ export async function startStudioServer(ctx: CliContext, port: number, host = '0
               narrationText = Object.values(narrationByFrame).join(' ');
               if (!narrationText) narrationText = lines.join(' ') || 'Chào mừng bạn đến với video.';
 
-              // Synthesize Edge-TTS
-              const voiceId = (body.voiceId || '').trim() || 'vi-VN-HoaiMyNeural';
-              updateTaskProgress(projectId, projectName, 'synthesize_speech', 75, `Đang tổng hợp giọng đọc Edge-TTS (${voiceId})…`, webhookUrl);
-              sse({ type: 'autopilot_progress', stage: 'synthesize_speech', message: `Đang tổng hợp giọng đọc Edge-TTS (${voiceId})…` });
+              // Synthesize Speech via configured/active TTS provider (Viettel AI / Edge-TTS / OpenAI / ElevenLabs)
+              const voiceId = (body.voiceId || '').trim();
+              const activeProv = ctx.mediaConfig.getActiveProvider();
+              updateTaskProgress(projectId, projectName, 'synthesize_speech', 75, `Đang tổng hợp giọng đọc (${activeProv} / ${voiceId || 'mặc định'})…`, webhookUrl);
+              sse({ type: 'autopilot_progress', stage: 'synthesize_speech', message: `Đang tổng hợp giọng đọc (${activeProv} / ${voiceId || 'mặc định'})…` });
 
-              const edgeCreds = ctx.mediaConfig.resolveEdgeTts();
-              const nar = await generateEdgeTts({
-                text: narrationText,
+              const nar = await synthesizeNarrationUniversal(ctx, narrationText, {
                 voiceId,
-                creds: edgeCreds,
+                preferredProvider: activeProv,
               });
 
               const { asset } = await ctx.orchestrator.addBufferAsset(
@@ -920,12 +1011,13 @@ export async function startStudioServer(ctx: CliContext, port: number, host = '0
           }
 
           if (wantNarration) {
-            sse({ type: 'audio_progress', stage: 'narration', message: 'đang tổng hợp giọng đọc Edge-TTS…' });
-            const edgeCreds = ctx.mediaConfig.resolveEdgeTts();
-            const nar = await generateEdgeTts({
-              text: body.narration!.text!.trim(),
-              voiceId: body.narration!.voiceId || 'vi-VN-HoaiMyNeural',
-              creds: edgeCreds,
+            const activeProv = (body.narration as { provider?: string } | undefined)?.provider || ctx.mediaConfig.getActiveProvider();
+            sse({ type: 'audio_progress', stage: 'narration', message: `đang tổng hợp giọng đọc (${activeProv})…` });
+            const nar = await synthesizeNarrationUniversal(ctx, body.narration!.text!.trim(), {
+              voiceId: body.narration!.voiceId,
+              preferredProvider: (body.narration as { provider?: string } | undefined)?.provider,
+              speed: (body.narration as { speed?: number } | undefined)?.speed,
+              withoutFilter: (body.narration as { withoutFilter?: boolean } | undefined)?.withoutFilter,
             });
             const { asset } = await ctx.orchestrator.addBufferAsset(
               projectId,
@@ -980,8 +1072,24 @@ export async function startStudioServer(ctx: CliContext, port: number, host = '0
           // Only TextNode carries copy; fall back to label/id for entity/data.
           const nodeText = (n: typeof graph.nodes[number]): string =>
             (n.kind === 'text' ? n.text : undefined) ?? n.label ?? n.id;
-          const allFrames = graph.nodes.map((n, i) => ({ id: n.id, idx: i, text: nodeText(n).replace(/\n/g, ' ').slice(0, 240) }));
-          const frameLines = allFrames.map((f) => `${f.idx + 1}. ${f.text}`).join('\n');
+          const allFrames = graph.nodes.map((n, i) => {
+            const dur = n.durationSec || 5;
+            const minW = Math.max(6, Math.round(dur * 2.0));
+            const maxW = Math.round(dur * 3.4);
+            const targetW = Math.round(dur * 2.8);
+            return {
+              id: n.id,
+              idx: i,
+              durationSec: dur,
+              minWords: minW,
+              maxWords: maxW,
+              targetWords: targetW,
+              text: nodeText(n).replace(/\n/g, ' ').slice(0, 240),
+            };
+          });
+          const frameLines = allFrames.map((f) =>
+            `Phân cảnh ${f.idx + 1} (${f.durationSec}s — giới hạn: ${f.minWords}–${f.maxWords} từ tiếng Việt, mục tiêu ~${f.targetWords} từ): ${f.text}`
+          ).join('\n');
 
           const narrationByFrame: Record<string, string> = {};
 
@@ -990,15 +1098,18 @@ export async function startStudioServer(ctx: CliContext, port: number, host = '0
             const target = allFrames.find((f) => f.id === body.frameId);
             if (!target) return json(res, 400, { error: `frame "${body.frameId}" not in content-graph` });
             const prompt = [
-              `This is a ${allFrames.length}-frame video. Write the spoken NARRATION for FRAME ${target.idx + 1} ONLY.`,
+              `You are a master documentarian and essayist. Write an in-depth, captivating spoken NARRATION for FRAME ${target.idx + 1} ONLY in natural VIETNAMESE (tiếng Việt).`,
               ``,
-              `All frames (for context):`,
+              `All frames (for context and continuity):`,
               frameLines,
               ``,
               graph.synopsis ? `Synopsis: ${graph.synopsis}` : '',
               ``,
-              `Write ONE short spoken sentence narrating frame ${target.idx + 1} ("${target.text}") specifically — distinct, not generic.`,
-              `Same language as the frame text. Plain text only: just the sentence, no numbering, quotes, or markdown.`,
+              `DYNAMIC PACING & EXACT WORD BUDGET (CRITICAL):`,
+              `- MANDATORY LANGUAGE: Natural, fluent, thought-provoking VIETNAMESE (tiếng Việt).`,
+              `- DURATION LIMIT: Frame ${target.idx + 1} is ${target.durationSec}s long. You MUST write EXACTLY ${target.minWords} to ${target.maxWords} Vietnamese words (target ~${target.targetWords} words). Do NOT exceed ${target.maxWords} words so speech finishes within ${target.durationSec}s.`,
+              `- QUALITY: Dense with meaning, elegant phrasing, capturing the core insight without superfluous fluff.`,
+              `- Output on ONE single line. Plain text only: no numbering, bullets, quotes, or markdown.`,
             ].filter((l) => l !== undefined).join('\n');
             const raw = (await callAgentSimple(agentDef, prompt, projectDir)).trim();
             const line = raw.split('\n').map((l) => l.replace(/^\s*(?:\d+[.)、]|[-*•])\s*/, '').trim()).find((l) => l.length > 0) ?? raw;
@@ -1006,18 +1117,23 @@ export async function startStudioServer(ctx: CliContext, port: number, host = '0
           } else {
             // ---- global: one line per frame, in order ----
             const prompt = [
-              `Write a spoken NARRATION script for this ${allFrames.length}-frame video — ONE line per frame, IN FRAME ORDER.`,
+              `You are a master documentarian and storyteller. Write an in-depth, captivating, high-retention spoken NARRATION script in natural VIETNAMESE (tiếng Việt) for this ${allFrames.length}-frame video — EXACTLY ONE line per frame, IN FRAME ORDER.`,
               ``,
-              `Frames (in order):`,
+              `Frames & Duration Limits (in order):`,
               frameLines,
               ``,
               graph.synopsis ? `Synopsis: ${graph.synopsis}` : '',
               ``,
-              `Rules:`,
-              `- Output EXACTLY ${allFrames.length} lines, one per frame, in the SAME order. Line 1 narrates frame 1, etc.`,
-              `- Each line is ONE short spoken sentence about THAT specific frame's content — distinct per frame, not a generic restatement.`,
-              `- The lines should still flow as a continuous voiceover read top to bottom.`,
-              `- Same language as the frame text. Plain text only: one sentence per line, no numbering, bullets, blank lines, or markdown.`,
+              `DYNAMIC PACING & EXACT WORD BUDGET (CRITICAL):`,
+              `- Tốc độ đọc tiếng Việt chuẩn, nghe thoải mái nhất là ~2.8 đến 3.2 từ/giây. Lời thuyết minh của mỗi phân cảnh PHẢI VỪA VẶN HOÀN HẢO với thời lượng số giây của phân cảnh đó:`,
+              `  · Phân cảnh 3s: Viết từ 6–10 từ tiếng Việt.`,
+              `  · Phân cảnh 5s: Viết từ 12–18 từ tiếng Việt (tối đa 20 từ).`,
+              `  · Phân cảnh 8s: Viết từ 18–26 từ tiếng Việt.`,
+              `  · Phân cảnh 10s: Viết từ 25–34 từ tiếng Việt.`,
+              `- TUÂN THỦ NGHIÊM NGẶT giới hạn số từ được ghi ở từng phân cảnh bên trên. Không được viết quá dài làm tràn âm thanh, không viết quá ngắn gây trống trải.`,
+              `- CHẤT LƯỢNG TỰ SỰ: Câu văn súc tích, đi thẳng vào bản chất vấn đề, tự nhiên, cuốn hút, giàu hình ảnh, không lan man thừa từ.`,
+              `- NARRATIVE ARC: Chuyển tiếp mượt mà từ cảnh mở đầu (nghịch lý/vấn đề), qua các cảnh phân tích, đến cảnh kết đúc kết thông điệp đắt giá.`,
+              `- FORMAT RULES: Output EXACTLY ${allFrames.length} lines (one line per frame, containing the sentence without line breaks inside). Plain text only: no numbering, bullets, blank lines, quotes, or markdown.`,
             ].filter((l) => l !== undefined).join('\n');
             const raw = (await callAgentSimple(agentDef, prompt, projectDir)).trim();
             const lines = raw.split('\n').map((l) => l.replace(/^\s*(?:\d+[.)、]|[-*•])\s*/, '').trim()).filter((l) => l.length > 0);
@@ -1061,8 +1177,106 @@ export async function startStudioServer(ctx: CliContext, port: number, host = '0
         return json(res, 200, { ok: true, target, platform });
       }
 
-      // MiniMax audio API config — GET status (masked), POST to save, DELETE to clear.
-      // Lets users configure the key in the Settings UI instead of env vars.
+      // Audio voices catalog grouped by provider
+      if (url.pathname === '/api/audio/voices' && m === 'GET') {
+        return json(res, 200, {
+          activeProvider: ctx.mediaConfig.getActiveProvider(),
+          providers: {
+            viettelTts: {
+              name: 'Viettel AI TTS (Tiếng Việt đa vùng miền)',
+              voices: VIETTEL_TTS_VOICES,
+            },
+            edgeTts: {
+              name: 'Edge-TTS (Miễn phí qua 9router)',
+              voices: EDGE_TTS_VOICES,
+            },
+            openaiTts: {
+              name: 'OpenAI TTS (Chuẩn quốc tế / Tương thích OneAPI)',
+              voices: OPENAI_TTS_VOICES,
+            },
+            elevenlabsTts: {
+              name: 'ElevenLabs (Voice Cloning cao cấp)',
+              voices: ELEVENLABS_DEFAULT_VOICES,
+            },
+          },
+        });
+      }
+
+      // Audio API config — Full status of all providers
+      if (url.pathname === '/api/config/audio' && m === 'GET') {
+        return json(res, 200, ctx.mediaConfig.getAllAudioProvidersStatus());
+      }
+
+      // Switch active audio provider
+      if (url.pathname === '/api/config/audio/active' && m === 'POST') {
+        const body = (await readBody(req)) as { provider?: string };
+        if (body.provider) {
+          ctx.mediaConfig.setActiveProvider(body.provider as any);
+        }
+        return json(res, 200, ctx.mediaConfig.getAllAudioProvidersStatus());
+      }
+
+      // Viettel AI TTS API config (https://viettelai.vn/tts/speech_synthesis)
+      if (url.pathname === '/api/config/viettel' && m === 'GET') {
+        return json(res, 200, ctx.mediaConfig.getViettelTtsStatus());
+      }
+      if (url.pathname === '/api/config/viettel' && m === 'POST') {
+        const body = (await readBody(req)) as {
+          token?: string;
+          baseUrl?: string;
+          voice?: string;
+          speed?: number;
+          withoutFilter?: boolean;
+        };
+        const token = (body.token ?? '').trim();
+        if (!token) return json(res, 400, { error: 'Token Viettel AI là bắt buộc' });
+        ctx.mediaConfig.setViettelTts({
+          token,
+          baseUrl: body.baseUrl,
+          voice: body.voice,
+          speed: body.speed,
+          withoutFilter: body.withoutFilter,
+        });
+        return json(res, 200, ctx.mediaConfig.getAllAudioProvidersStatus());
+      }
+      if (url.pathname === '/api/config/viettel' && m === 'DELETE') {
+        ctx.mediaConfig.clearViettelTts();
+        return json(res, 200, ctx.mediaConfig.getAllAudioProvidersStatus());
+      }
+
+      // OpenAI TTS config
+      if (url.pathname === '/api/config/openai-tts' && m === 'GET') {
+        return json(res, 200, ctx.mediaConfig.getOpenAiTtsStatus());
+      }
+      if (url.pathname === '/api/config/openai-tts' && m === 'POST') {
+        const body = (await readBody(req)) as { apiKey?: string; baseUrl?: string; model?: string };
+        const key = (body.apiKey ?? '').trim();
+        if (!key) return json(res, 400, { error: 'apiKey là bắt buộc' });
+        ctx.mediaConfig.setOpenAiTts(key, body.baseUrl, body.model);
+        return json(res, 200, ctx.mediaConfig.getAllAudioProvidersStatus());
+      }
+      if (url.pathname === '/api/config/openai-tts' && m === 'DELETE') {
+        ctx.mediaConfig.clearOpenAiTts();
+        return json(res, 200, ctx.mediaConfig.getAllAudioProvidersStatus());
+      }
+
+      // ElevenLabs TTS config
+      if (url.pathname === '/api/config/elevenlabs' && m === 'GET') {
+        return json(res, 200, ctx.mediaConfig.getElevenLabsTtsStatus());
+      }
+      if (url.pathname === '/api/config/elevenlabs' && m === 'POST') {
+        const body = (await readBody(req)) as { apiKey?: string; baseUrl?: string; modelId?: string };
+        const key = (body.apiKey ?? '').trim();
+        if (!key) return json(res, 400, { error: 'apiKey là bắt buộc' });
+        ctx.mediaConfig.setElevenLabsTts(key, body.baseUrl, body.modelId);
+        return json(res, 200, ctx.mediaConfig.getAllAudioProvidersStatus());
+      }
+      if (url.pathname === '/api/config/elevenlabs' && m === 'DELETE') {
+        ctx.mediaConfig.clearElevenLabsTts();
+        return json(res, 200, ctx.mediaConfig.getAllAudioProvidersStatus());
+      }
+
+      // MiniMax audio API config
       if (url.pathname === '/api/config/minimax' && m === 'GET') {
         return json(res, 200, ctx.mediaConfig.getMinimaxStatus());
       }
@@ -1071,25 +1285,22 @@ export async function startStudioServer(ctx: CliContext, port: number, host = '0
         const key = (body.apiKey ?? '').trim();
         if (!key) return json(res, 400, { error: 'apiKey is required' });
         ctx.mediaConfig.setMinimax(key, body.baseUrl);
-        return json(res, 200, ctx.mediaConfig.getMinimaxStatus());
+        return json(res, 200, ctx.mediaConfig.getAllAudioProvidersStatus());
       }
       if (url.pathname === '/api/config/minimax' && m === 'DELETE') {
         ctx.mediaConfig.clearMinimax();
-        return json(res, 200, ctx.mediaConfig.getMinimaxStatus());
+        return json(res, 200, ctx.mediaConfig.getAllAudioProvidersStatus());
       }
 
       // Edge-TTS audio API config (9router)
-      if (url.pathname === '/api/config/audio' && m === 'GET') {
-        return json(res, 200, ctx.mediaConfig.getEdgeTtsStatus());
-      }
-      if (url.pathname === '/api/config/audio' && m === 'POST') {
+      if (url.pathname === '/api/config/edge-tts' && m === 'POST') {
         const body = (await readBody(req)) as { apiKey?: string; baseUrl?: string };
         ctx.mediaConfig.setEdgeTts((body.apiKey ?? '').trim(), body.baseUrl);
-        return json(res, 200, ctx.mediaConfig.getEdgeTtsStatus());
+        return json(res, 200, ctx.mediaConfig.getAllAudioProvidersStatus());
       }
-      if (url.pathname === '/api/config/audio' && m === 'DELETE') {
+      if (url.pathname === '/api/config/edge-tts' && m === 'DELETE') {
         ctx.mediaConfig.clearEdgeTts();
-        return json(res, 200, ctx.mediaConfig.getEdgeTtsStatus());
+        return json(res, 200, ctx.mediaConfig.getAllAudioProvidersStatus());
       }
 
       // Agents (detected on each call; cheap thanks to the in-process cache)
@@ -3596,7 +3807,7 @@ async function runSplitMultiFrameGenerate(
   } else {
   onProgress(`📋 Đang lập kịch bản ${frameCountReq} phân cảnh…`);
   const graphPromptParts: string[] = [];
-  graphPromptParts.push(`Plan a ${frameCountReq}-frame HTML video storyboard. Output ONLY a content-graph JSON in a fenced \`\`\`json#content-graph block — no HTML, no prose outside.`);
+  graphPromptParts.push(`Plan a ${frameCountReq}-frame HTML video storyboard with high retention and intellectual depth. Output ONLY a content-graph JSON in a fenced \`\`\`json#content-graph block — no HTML, no prose outside.`);
   graphPromptParts.push('');
   graphPromptParts.push(`Inputs (use literally — do NOT invent brand names or facts beyond these):`);
   graphPromptParts.push(`- Thể loại / type: ${pickedType || '(unspecified)'} (this is the FORMAT, NOT the subject — never make the video be "about" the type itself)`);
@@ -3622,30 +3833,42 @@ async function runSplitMultiFrameGenerate(
   graphPromptParts.push(`- Tổng thời lượng: ${totalDurationSec}s split across ${frameCountReq} frames (~${perFrameDurationSec}s each)`);
   graphPromptParts.push('');
   if (sourceTexts.length > 0) {
-    graphPromptParts.push(`GROUNDING (REQUIRED): every node's text must come from the SOURCE MATERIAL above — quote its real product names, facts, numbers. The synopsis must name the source's actual subject. BANNED: generic filler about the content TYPE that would fit any video. If a line could fit any topic, it's wrong.`);
+    graphPromptParts.push(`GROUNDING & INTELLECTUAL DEPTH (REQUIRED):
+- Every node's text must extract real facts, technical mechanisms, core insights, and striking numbers from the SOURCE MATERIAL above.
+- NARRATIVE STRUCTURE (5-Act Story Arc):
+  1. Frame 1 (Hook / Core Paradox): Pose a compelling question, counter-intuitive paradox, or urgent challenge.
+  2. Frame 2 (Context / Shocking Scale / Root Cause): Reveal the magnitude, key metrics, or hidden realities.
+  3. Frame 3 (The Core Mechanism / Philosophy): Explain the fundamental breakthrough or why it works from first principles.
+  4. Frame 4 (Execution / Proven Pillars / Key Rules): Concrete evidence, architecture, or actionable pillars.
+  5. Frame 5 (Takeaway / Vision / Philosophical Impact): Elevate the core message into a memorable, thought-provoking conclusion.
+- BANNED: generic surface-level filler that could fit any video.`);
     graphPromptParts.push('');
   }
-  graphPromptParts.push(`Schema (keep all keys; one node per frame; nodes[].id should be a short readable slug like "intro" / "stat_users" / "outro"):`);
+  graphPromptParts.push(`Schema (keep all keys; one node per frame; nodes[].id should be a short readable slug like "intro" / "stat_speed" / "rules_grid" / "outro"):`);
   graphPromptParts.push('```json#content-graph');
   graphPromptParts.push(JSON.stringify({
     schemaVersion: 1,
     intent: 'explainer',
     synopsis: '<one-line description of the video>',
     nodes: Array.from({ length: frameCountReq }, (_, i) => {
-      const kind = i === 0 ? 'text' : i === frameCountReq - 1 ? 'entity' : 'data';
+      const isFirst = i === 0;
+      const isLast = i === frameCountReq - 1;
+      const kind = isFirst ? 'text' : isLast ? 'entity' : (i % 2 === 1 ? 'data' : 'text');
+      const frameIntent = isFirst ? 'intro' : isLast ? 'outro' : (kind === 'data' ? 'bar-chart' : 'stat-hero');
       const node: Record<string, unknown> = {
         id: `frame_${i + 1}`,
         kind,
+        frameIntent,
         durationSec: perFrameDurationSec,
-        text: '<headline / subtitle for this frame>',
+        text: '<headline / takeaway copy for this frame>',
       };
       if (kind === 'data') {
         node.data = {
-          title: '<short chart title>',
-          unit: '<optional unit, e.g. K / % / ★>',
+          title: '<short chart title (concise)>',
+          unit: '<short unit symbol: %, GB, x, K, ms — avoid long sentences>',
           items: [
-            { label: '<label>', value: 0 },
-            { label: '<label>', value: 0 },
+            { label: '<Item A>', value: 100 },
+            { label: '<Item B>', value: 340 },
           ],
         };
       }
@@ -3660,7 +3883,11 @@ async function runSplitMultiFrameGenerate(
   graphPromptParts.push('```');
   graphPromptParts.push('');
   graphPromptParts.push(`Replace the placeholder text in each node with concrete content from the inputs. Adjust intent to match (single-frame|explainer|data-viz|promo|comparison|other). Keep node ids unique. Do NOT return an empty reply. Do NOT emit any HTML this turn.`);
-  graphPromptParts.push(`DATA FRAMES: every \`kind:"data"\` node MUST carry a \`data\` object \`{ title?, unit?, items: [{ label, value }] }\` with at least 2 items and numeric \`value\`s drawn from the inputs/source — real figures, not placeholders (they can be animated with rolling counters / growing bars). The node's \`text\` still holds the headline. If a frame genuinely has no quantitative data, make it a \`text\` node instead of \`data\`.`);
+  graphPromptParts.push(`VISUAL ARCHETYPES GUIDANCE:
+1. \`bar-chart\` (\`kind:"data"\`): Use ONLY when comparing 2 or more distinct quantitative items (e.g. FAISS 1.0x vs Turbovec 3.4x, float32 31GB vs Turbovec 4GB). MUST carry a \`data\` object with numeric values and a SHORT unit symbol (e.g. "GB", "x", "%", "s", "K"). Do NOT put long phrases in \`unit\`.
+2. \`stat-hero\` / \`range-slider\` (\`kind:"text"\`): For a single impressive number or min-max range (e.g. "2,000–3,000 new products/year", "4–12 letters", "99.9% uptime"). Do NOT force these into two awkward "Minimum / Maximum" column bars; put the hero range/figure directly in the headline \`text\`.
+3. \`pill-grid\` / \`feature-pillars\` (\`kind:"text"\`): For structured rules, categories, or bullet points (e.g. "Bookshelves → Men's names", "Sofas → Place names").
+4. \`quote-statement\` / \`intro\` / \`outro\` (\`kind:"text" | "entity"\`): For hooks, brand logos, or concluding calls-to-action.`);
   graphPromptParts.push(`STRICT JSON: the block must be valid JSON. Inside string values do NOT use straight double-quotes ("…") — if you need to quote a term or title, use «» or “ ” or single quotes. No trailing commas. No comments.`);
 
   const graphPrompt = graphPromptParts.join('\n');
@@ -3672,7 +3899,7 @@ async function runSplitMultiFrameGenerate(
   if (!graphMatch || !graphMatch[1]) {
     onProgress('  ↻ Kịch bản phản hồi rỗng, đang thử lại…');
     await new Promise((r) => setTimeout(r, 1500));
-    const retryGraphPrompt = `Output ONE JSON content-graph block for a ${frameCountReq}-frame video in \`\`\`json.\nTopic: ${openingTopic || 'Video'}\n\nExample format:\n\`\`\`json\n{\n  "schemaVersion": 1,\n  "intent": "explainer",\n  "synopsis": "Overview",\n  "nodes": [\n    { "id": "frame_1", "kind": "text", "durationSec": ${perFrameDurationSec}, "text": "Intro text" },\n    { "id": "frame_2", "kind": "text", "durationSec": ${perFrameDurationSec}, "text": "Details text" }\n  ],\n  "edges": [{ "from": "frame_1", "to": "frame_2", "kind": "sequence" }]\n}\n\`\`\`\nFill in real text based on the topic. Begin with \`\`\`json.`;
+    const retryGraphPrompt = `Output ONE JSON content-graph block for a ${frameCountReq}-frame video in \`\`\`json.\nTopic: ${openingTopic || 'Video'}\n\nExample format:\n\`\`\`json\n{\n  "schemaVersion": 1,\n  "intent": "explainer",\n  "synopsis": "Overview",\n  "nodes": [\n    { "id": "frame_1", "kind": "text", "frameIntent": "intro", "durationSec": ${perFrameDurationSec}, "text": "Intro text" },\n    { "id": "frame_2", "kind": "text", "frameIntent": "stat-hero", "durationSec": ${perFrameDurationSec}, "text": "Key Metric" }\n  ],\n  "edges": [{ "from": "frame_1", "to": "frame_2", "kind": "sequence" }]\n}\n\`\`\`\nFill in real text based on the topic. Begin with \`\`\`json.`;
     graphText = await callAgentSimple(agentDef, retryGraphPrompt, projectDir, agentModel);
     graphMatch = /```json#content-graph\s*\n([\s\S]*?)```/i.exec(graphText)
       ?? /```json\s*\n([\s\S]*?)```/i.exec(graphText)
@@ -3708,6 +3935,9 @@ async function runSplitMultiFrameGenerate(
     fp.push(`Generate ONE complete HTML page for frame "${nodeId}" of a ${graph.nodes.length}-frame video. Output ONE \`\`\`html block, nothing else.`);
     fp.push('');
     fp.push(`Frame ${i + 1} of ${graph.nodes.length}: ${frameContext}`);
+    if (node.frameIntent) {
+      fp.push(`Frame Visual Archetype: ${node.frameIntent}`);
+    }
     if (restyleOnly) {
       fp.push(`RESTYLE: keep this frame's TEXT EXACTLY as given above — same headline, subtitle, numbers, wording. Do NOT rewrite, translate, or reword anything. Change ONLY the visual style (layout, colour, typography, motion) to: ${styleLabel || pickedStyle || '(the new style)'}.`);
     }
@@ -3732,7 +3962,17 @@ async function runSplitMultiFrameGenerate(
       for (const a of frameSourceTexts) fp.push((a.inlineText ?? '').slice(0, 3000));
       fp.push('');
     }
-    fp.push(`Output: begin with \`\`\`html and end with \`\`\`. Inline CSS + JS, full-bleed ${resolution}, opens with an animation timeline. Tag visible text with data-hv-text. CDN imports (Tailwind, GSAP) fine. No prose outside the block.`);
+    fp.push(`DESIGN & LAYOUT RULES (CRITICAL):
+- Full-bleed ${resolution}, overflow: hidden, zero scrollbars.
+- Typographic hierarchy: Eyebrow/Kicker (small, uppercase, tracking) -> Headline / Hero Figure (large, bold, high contrast) -> Subtitle / Description (clean).
+- Anti-collision padding: Ensure at least 8% padding from screen edges so content never overflows.
+- Data / Stat frames:
+  · If displaying a range or hero figure: render a prominent hero number or range slider with subtitle below.
+  · If displaying a bar chart: cap bar heights at 50% screen height so value numbers NEVER collide with the title.
+  · Animate numbers smoothly with GSAP counter / spring on load.
+- Tag all visible textual content with data-hv-text for studio editing.`);
+    fp.push('');
+    fp.push(`Output: begin with \`\`\`html and end with \`\`\`. Inline CSS + JS, full-bleed ${resolution}, opens with an animation timeline. CDN imports (Tailwind, GSAP) allowed. No prose outside the block.`);
     fp.push('');
     if (templateHtml) {
       fp.push(`Template HTML — this is the REQUIRED visual style for THIS frame. Reuse its exact palette, background, typography, layout structure and animation approach; only swap in this frame's text/data. Do NOT invent a different theme:`);
@@ -3745,13 +3985,23 @@ async function runSplitMultiFrameGenerate(
       fp.push(`Skeleton to extend (replace placeholder, expand styling per type / style):`);
       fp.push('```html');
       fp.push(`<!doctype html>
-<html lang="vi"><head><meta charset="utf-8"><style>
-html,body{margin:0;height:100%;background:#000;color:#fff;overflow:hidden;font-family:system-ui,-apple-system,sans-serif}
-.stage{width:100vw;height:100vh;display:grid;place-items:center;text-align:center;padding:6vw}
-h1{font-size:8vw;letter-spacing:-.03em;animation:in 1s ease forwards;opacity:0;transform:translateY(24px)}
-@keyframes in{to{opacity:1;transform:none}}
+<html lang="vi"><head><meta charset="utf-8">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/gsap/3.12.5/gsap.min.js"></script>
+<style>
+html,body{margin:0;height:100%;background:#0B0F17;color:#F8FAFC;overflow:hidden;font-family:system-ui,-apple-system,sans-serif}
+.stage{width:100vw;height:100vh;display:flex;flex-direction:column;justify-content:center;padding:8vw;box-sizing:border-box}
+.kicker{font-size:3.5vw;font-weight:700;letter-spacing:0.15em;text-transform:uppercase;color:#FF5A2C;margin-bottom:2vh}
+.hero{font-size:9vw;font-weight:900;letter-spacing:-0.03em;line-height:1.1;margin:0 0 2vh 0}
+.desc{font-size:4.2vw;color:#94A3B8;line-height:1.4;margin:0;max-width:90%}
 </style></head><body>
-<div class="stage"><h1 data-hv-text="headline">TIÊU ĐỀ</h1></div>
+<div class="stage">
+  <div class="kicker" data-hv-text="kicker">ĐIỂM NỔI BẬT</div>
+  <h1 class="hero" data-hv-text="headline">Nội dung chính</h1>
+  <p class="desc" data-hv-text="subtitle">Mô tả chi tiết và các số liệu cụ thể đi kèm.</p>
+</div>
+<script>
+gsap.from(".stage > *", { y: 28, opacity: 0, duration: 0.8, stagger: 0.15, ease: "power3.out" });
+</script>
 </body></html>`);
       fp.push('```');
       if (priorHtml && priorHtml.length > 0) {
